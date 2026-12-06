@@ -3726,10 +3726,12 @@ async fn reencode_fragment(dataset: &mut Dataset, fragment_id: u64) -> Result<bo
     };
     // Unbounded row target: exactly one output per input, byte cap permitting.
     let options = compaction_options(usize::MAX);
+    let metadata = fragment.metadata().clone();
+    let mut task = TaskData::rewrite_fragments(vec![metadata.clone()]);
+    task.output_clustering_id = metadata.clustering_id;
+    task.output_metadata = metadata.metadata;
     let rewritten = CompactionTask {
-        task: TaskData {
-            fragments: vec![fragment.metadata().clone()],
-        },
+        task,
         read_version: dataset.version().version,
         options: options.clone(),
     }

@@ -1,0 +1,60 @@
+name: Lance 15 JSON compression trial
+
+on:
+  push:
+    branches: [experiment/pond-04-lance-zstd]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pond-lance-zstd-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  trial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Resolve Lance 15 dependency graph
+        run: |
+          rustc --version
+          cargo metadata --locked --format-version 1 --features pond-db/json-zstd > /tmp/pond-metadata.json
+          cargo tree -p pond-db --features json-zstd -d > /tmp/pond-duplicates.txt
+      - name: Format trial code
+        run: |
+          cargo fmt --all
+          git diff --binary -- . ':!Cargo.lock' > /tmp/pond-format.patch
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lance15-lock-review
+          path: |
+            Cargo.lock
+            /tmp/pond-duplicates.txt
+            /tmp/pond-format.patch
+          retention-days: 7
+      - name: Compile trial and all test targets
+        run: |
+          cargo check --locked -p pond-db --all-targets --features json-zstd
+      - name: Test JSON field and storage format
+        run: cargo test --locked -p pond-db --lib --features json-zstd json_compression_keeps_extension_and_stable_format
+      - name: Compare compression modes and verify round-trip
+        run: |
+          set -o pipefail
+          cargo test --locked -p pond-db --lib --features json-zstd json_compression_storage_trial -- --ignored --nocapture 2>&1 | tee /tmp/pond-compression-results.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lance15-compression-results
+          path: /tmp/pond-compression-results.txt
+          if-no-files-found: ignore
+          retention-days: 7

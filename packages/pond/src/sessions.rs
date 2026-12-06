@@ -6811,14 +6811,173 @@ fn legacy_blob_field(name: &str, nullable: bool) -> Field {
     )
 }
 
-// Deliberately NO `lance-encoding:compression` metadata (#89): lance's
-// miniblock zstd compresses tiny chunks independently and cannot reach the
-// cross-row redundancy where the real ratio lives - measured 0% on real
-// corpora vs 4.8-7.4x full-window, while values > 32 KiB are already
-// compressed per-value by default. Tool analytics avoid the fat column via
-// the materialized tool_name/call_id/is_failure columns instead.
+// Keep the JSON extension metadata and the stable 2.1 file format.
+// The larger window is experimental: 2.1 ignores binary hints >= 32 KiB.
 fn json_field(name: &str, nullable: bool) -> Field {
-    lance_arrow::json::json_field(name, nullable)
+    if cfg!(feature = "json-zstd") {
+        json_field_encoding(name, nullable, Some("zstd"), Some(16_384))
+    } else {
+        lance_arrow::json::json_field(name, nullable)
+    }
+}
+
+fn json_field_encoding(
+    name: &str,
+    nullable: bool,
+    codec: Option<&str>,
+    chunk_bytes: Option<usize>,
+) -> Field {
+    let mut field = lance_arrow::json::json_field(name, nullable);
+    let mut metadata = field.metadata().clone();
+    if let Some(codec) = codec {
+        metadata.insert("lance-encoding:compression".to_owned(), codec.to_owned());
+        if codec == "zstd" {
+            metadata.insert("lance-encoding:compression-level".to_owned(), "3".to_owned());
+        }
+    }
+    if let Some(bytes) = chunk_bytes {
+        metadata.insert("lance-encoding:minichunk-size".to_owned(), bytes.to_string());
+    }
+    field.set_metadata(metadata);
+    field
+}
+
+#[cfg(test)]
+mod json_compression_trial {
+    use super::*;
+
+    #[test]
+    fn json_compression_keeps_extension_and_stable_format() {
+        let field = json_field("variant_data", false);
+        assert!(lance_arrow::json::is_json_field(&field));
+        if cfg!(feature = "json-zstd") {
+            assert_eq!(
+                field.metadata().get("lance-encoding:compression").map(String::as_str),
+                Some("zstd")
+            );
+            assert_eq!(
+                field.metadata().get("lance-encoding:minichunk-size").map(String::as_str),
+                Some("16384")
+            );
+        }
+        assert_eq!(
+            write_params_for_create().data_storage_version,
+            Some(LanceFileVersion::V2_1)
+        );
+    }
+
+    // Set POND_JSON_BENCH_INPUT to local, sanitized JSONL. Each line is one JSON value.
+    #[tokio::test]
+    #[ignore = "storage benchmark; use a representative local JSONL sample"]
+    async fn json_compression_storage_trial() -> Result<()> {
+        use lance::deps::arrow_array::LargeBinaryArray;
+
+        let values: Vec<Value> = match std::env::var_os("POND_JSON_BENCH_INPUT") {
+            Some(path) => std::fs::read_to_string(path)?
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(serde_json::from_str)
+                .collect::<std::result::Result<_, _>>()?,
+            None => (0..8192)
+                .map(|i| {
+                    let mut state = i as u64 + 1;
+                    let noise: String = (0..(i % 1024))
+                        .map(|_| {
+                            state ^= state << 13;
+                            state ^= state >> 7;
+                            state ^= state << 17;
+                            char::from(b'!' + (state % 90) as u8)
+                        })
+                        .collect();
+                    serde_json::json!({
+                        "tool": "exec",
+                        "call_id": format!("call-{i}"),
+                        "output": "cargo check --workspace; checking package dependencies\n".repeat(1 + i % 64),
+                        "opaque": noise,
+                        "status": i % 3
+                    })
+                })
+                .collect(),
+        };
+        anyhow::ensure!(!values.is_empty(), "JSON benchmark input is empty");
+        let encoded: Vec<Vec<u8>> = values.iter().map(json_bytes).collect::<Result<_>>()?;
+        let raw_bytes: usize = encoded.iter().map(Vec::len).sum();
+        let array = Arc::new(LargeBinaryArray::from_iter_values(
+            encoded.iter().map(Vec::as_slice),
+        ));
+        let temp = tempfile::TempDir::new()?;
+        let modes = [
+            ("baseline", None, None),
+            ("zstd-default", Some("zstd"), None),
+            ("zstd-16k", Some("zstd"), Some(16_384)),
+            ("zstd-24k", Some("zstd"), Some(24_576)),
+            ("fsst-16k", Some("fsst"), Some(16_384)),
+        ];
+        let mut baseline = 0;
+        for (label, codec, chunk) in modes {
+            let path = temp.path().join(label);
+            let schema = Arc::new(Schema::new(vec![
+                json_field_encoding("variant_data", false, codec, chunk),
+            ]));
+            let batch = RecordBatch::try_new(schema.clone(), vec![array.clone()])?;
+            let reader = RecordBatchIterator::new([Ok(batch)], schema);
+            let started = std::time::Instant::now();
+            let dataset = Dataset::write(
+                reader,
+                path.to_str().context("non-UTF-8 scratch path")?,
+                Some(write_params_for_create()),
+            ).await?;
+            let write_ms = started.elapsed().as_millis();
+            let take_started = std::time::Instant::now();
+            let sample = [values.len() - 1, 0, values.len() / 2];
+            for index in sample {
+                let projection = ProjectionRequest::from_columns(
+                    ["variant_data"],
+                    dataset.schema(),
+                );
+                let batch = dataset.take(&[index as u64], projection).await?;
+                assert_eq!(batch.num_rows(), 1);
+                let json = json_column(&batch, "variant_data", 0)?
+                    .context("unexpected null point read")?;
+                let value: Value = serde_json::from_slice(&json)?;
+                assert_eq!(value, values[index], "{label} point row {index}");
+            }
+            let take_us = take_started.elapsed().as_micros();
+            let bytes = walkdir::WalkDir::new(path.join("data"))
+                .into_iter()
+                .collect::<std::result::Result<Vec<_>, _>>()?
+                .iter()
+                .filter(|entry| entry.file_type().is_file())
+                .map(|entry| entry.metadata().map(|m| m.len()))
+                .collect::<std::result::Result<Vec<_>, _>>()?
+                .into_iter()
+                .sum::<u64>();
+            anyhow::ensure!(bytes > 0, "no data files in {label}");
+            let scan_start = std::time::Instant::now();
+            let mut stream = dataset.scan().try_into_stream().await?;
+            let mut index = 0;
+            while let Some(batch) = stream.next().await {
+                let batch = batch?;
+                for row in 0..batch.num_rows() {
+                    let json = json_column(&batch, "variant_data", row)?
+                        .context("unexpected null JSON")?;
+                    let value: Value = serde_json::from_slice(&json)?;
+                    assert_eq!(value, values[index], "{label} row {index}");
+                    index += 1;
+                }
+            }
+            assert_eq!(index, values.len());
+            let read_ms = scan_start.elapsed().as_millis();
+            if label == "baseline" {
+                baseline = bytes;
+            }
+            eprintln!(
+                "{label}: rows={} JSONB_bytes={raw_bytes} data_file_bytes={bytes} baseline_ratio={:.3} write_ms={write_ms} three_point_reads_us={take_us} scan_verify_ms={read_ms}",
+                values.len(), baseline as f64 / bytes as f64
+            );
+        }
+        Ok(())
+    }
 }
 
 fn micros(timestamp: DateTime<Utc>) -> i64 {
