@@ -1,0 +1,95 @@
+name: Lance 15 fixture codec probe
+on:
+  push:
+    branches: [experiment/pond-04-codec-probe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install released Lance wheel (benchmark only)
+        run: python -m pip install --only-binary=:all: 'pylance==15.0.0' pyarrow
+      - name: Compare native codecs on public repository fixtures
+        run: |
+          python - <<'PY'
+          import json, pathlib, tempfile, time
+          import lance, pyarrow as pa
+          files = sorted(pathlib.Path("packages/pond/tests/fixtures/adapter").rglob("*.jsonl"))
+          values = []
+          skipped = 0
+          for file in files:
+              for line in file.read_text(encoding="utf-8", errors="replace").splitlines():
+                  if not line.strip():
+                      continue
+                  try:
+                      value = json.loads(line)
+                  except ValueError:
+                      skipped += 1
+                      continue
+                  values.append(json.dumps(value, ensure_ascii=True, separators=(",", ":")))
+          assert values
+          raw = "\n".join(values).encode()
+          print(f"INPUT files={len(files)} records={len(values)} skipped={skipped} json_bytes={len(raw)} lance={lance.__version__}")
+          print(f"FULL_WINDOW_ZSTD bytes={len(pa.compress(raw, codec='zstd', compression_level=3))} (JSON text; not a Lance dataset)")
+          arr = pa.array(values, type=pa.json_())
+          modes = [
+              ("2.1","default",None,None,None),
+              ("2.1","zstd", "zstd",3,None),
+              ("2.1","zstd16k","zstd",3,16384),
+              ("2.1","zstd24k","zstd",3,24576),
+              ("2.1","zstd24k_l9","zstd",9,24576),
+              ("2.1","fsst16k","fsst",None,16384),
+              ("2.2","default",None,None,None),
+              ("2.2","zstd64k","zstd",3,65536),
+              ("2.2","zstd128k","zstd",3,131072),
+              ("2.2","zstd256k","zstd",3,262144),
+              ("2.2","fsst128k","fsst",None,131072),
+          ]
+          expected = [json.loads(v) for v in values]
+          baselines = {}
+          failures = 0
+          with tempfile.TemporaryDirectory() as tmp:
+              for version, name, codec, level, chunk in modes:
+                  label = version + "-" + name
+                  md = {}
+                  if codec:
+                      md["lance-encoding:compression"] = codec
+                  if level is not None:
+                      md["lance-encoding:compression-level"] = str(level)
+                  if chunk is not None:
+                      md["lance-encoding:minichunk-size"] = str(chunk)
+                  schema = pa.schema([pa.field("variant_data", pa.json_(), nullable=False, metadata=md)])
+                  table = pa.Table.from_arrays([arr], schema=schema)
+                  path = pathlib.Path(tmp) / label
+                  try:
+                      start = time.monotonic()
+                      ds = lance.write_dataset(table, str(path), data_storage_version=version)
+                      write = time.monotonic() - start
+                      size = sum(p.stat().st_size for p in (path / "data").rglob("*") if p.is_file())
+                      assert size > 0
+                      indexes = [len(values)-1, 0, len(values)//2]
+                      start = time.monotonic()
+                      for i in indexes:
+                          assert json.loads(ds.take([i]).column(0)[0].as_py()) == expected[i]
+                      take = time.monotonic() - start
+                      start = time.monotonic()
+                      assert [json.loads(v) for v in ds.to_table().column(0).to_pylist()] == expected
+                      scan = time.monotonic() - start
+                      metadata = ds.schema.field("variant_data").metadata or {}
+                      for k,v in md.items():
+                          assert metadata.get(k.encode()) == v.encode(), f"metadata lost: {k}"
+                      if codec is None:
+                          baselines[version] = size
+                      ratio = baselines["2.1"] / size
+                      print(f"RESULT {label} data_bytes={size} ratio_vs_21_default={ratio:.4f} write_ms={write*1000:.1f} take3_ms={take*1000:.1f} scan_ms={scan*1000:.1f} lossless=true", flush=True)
+                  except Exception as exc:
+                      failures += 1
+                      print(f"FAILED {label} {type(exc).__name__}: {str(exc).splitlines()[0][:240]}", flush=True)
+          assert "2.1" in baselines, "baseline failed"
+          print(f"MODE_FAILURES={failures}")
+          PY
