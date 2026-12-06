@@ -39,6 +39,14 @@ jobs:
         run: |
           rustc --version
           cargo --version
+      - name: Install protoc
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler
+          else
+            brew install protobuf
+          fi
+          protoc --version
       - name: Resolve trial dependency graph
         run: |
           cargo metadata --format-version 1 --features pond-db/candding-backend > /tmp/pond-metadata.json
@@ -66,3 +74,18 @@ jobs:
         run: cargo test --locked -p pond-db --lib --features candding-backend candding_bge_smoke -- --ignored --nocapture
       - name: Hindsight native smoke
         run: cargo test --locked -p pond-db --lib --features candding-backend hindsight_native_smoke -- --ignored --nocapture
+      - name: Build release benchmark binaries
+        run: |
+          cargo build --release --locked -p pond-db --features candding-backend --bin pond
+          mkdir -p dist
+          cp target/release/pond dist/pond
+          cargo bench --locked -p pond-db --features candding-backend --bench embed_bench --no-run --message-format=json \
+            | jq -r 'select(.executable != null) | .executable' > /tmp/bench-executables.txt
+          while read -r exe; do cp "$exe" "dist/$(basename "$exe" | sed 's/-[0-9a-f]\{16\}$//')"; done < /tmp/bench-executables.txt
+          ls -l dist
+      - name: Save benchmark binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: pond-bench-${{ matrix.os }}-${{ matrix.device }}
+          path: dist/
+          retention-days: 14
