@@ -1,0 +1,28 @@
+name: Mainline cleanup checkpoint trial
+
+on:
+  push:
+    branches: [fix/pond-cleanup-checkpoints]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Compile mainline
+        run: cargo check --locked -p pond-db --all-targets
+      - name: Cleanup checkpoint regression
+        run: cargo test --locked -p pond-db --lib cleanup_checkpoint_survives_restarts_and_skipped_multiples
+      - name: Existing interval regression
+        run: cargo test --locked -p pond-db --lib cleanup_due_gates_on_version_interval

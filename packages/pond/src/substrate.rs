@@ -44,7 +44,7 @@ use lance_tokenizer::TokenStream;
 use roaring::RoaringBitmap;
 use std::{
     collections::{BTreeMap, HashMap},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -1009,11 +1009,9 @@ pub fn default_cleanup_older_than() -> chrono::Duration {
     chrono::Duration::hours(1)
 }
 
-/// `pond sync` runs every few minutes, and the per-table version-log walk costs
-/// ~9 s over S3 to reclaim roughly one version, so it fires only on manifest
-/// versions that are an EXACT multiple of this. That PACES cleanup, it does not
-/// bound the gap (see [`cleanup_due`]); 16 left the pending set at 26 GiB on the
-/// real store against a 1 h [`default_cleanup_older_than`] window, 8 halves it.
+/// `pond sync` amortizes the per-table version-log walk (~9 s on S3) using
+/// a local checkpoint of the last successful cleanup. Checkpoints avoid
+/// skipped multiples when the manifest advances several versions per run.
 /// `pond optimize` and the one-shot `pond copy` keep interval 1, cleaning always.
 pub const DEFAULT_SYNC_CLEANUP_INTERVAL: u64 = 8;
 
@@ -1048,10 +1046,8 @@ pub struct MaintenancePolicy {
     pub compaction_fragment_cap: usize,
     /// Manifest-retention window handed to `cleanup_old_versions`.
     pub cleanup_older_than: chrono::Duration,
-    /// Run `cleanup_old_versions` for a table only when its manifest version is
-    /// a multiple of this (`1` = every optimize). The frequent `pond sync` path
-    /// raises it so most syncs skip the version-log walk; see
-    /// [`DEFAULT_SYNC_CLEANUP_INTERVAL`].
+    /// Reclaim versions after this many commits since the last checkpoint
+    /// (`1` = every optimize). Callers without a checkpoint retain modulo pacing.
     pub cleanup_interval: u64,
     /// Defer a scalar (BTree/bitmap) index fold until its unindexed tail reaches
     /// this many rows; `0` folds every run. The frequent `pond sync` path raises
@@ -2018,6 +2014,7 @@ pub struct Handle {
     /// to display where the bytes live and to decide whether to walk a local
     /// directory or issue a remote `LIST` for sizing.
     location: Url,
+    cleanup_checkpoint_dir: Option<PathBuf>,
     /// Freshness window applied to the lazily-opened `sessions` and `parts`
     /// datasets when they first open, matching the eager `messages` open's
     /// scheme-keyed `refresh_after`.
@@ -2332,6 +2329,7 @@ impl Handle {
             nm_ident,
             storage_options,
             location: location.clone(),
+            cleanup_checkpoint_dir: None,
             lazy_refresh_after: refresh_after,
             store_wrapper: wrapper,
         };
@@ -2340,6 +2338,20 @@ impl Handle {
 
     pub fn location(&self) -> &Url {
         &self.location
+    }
+
+    pub(crate) fn set_cleanup_checkpoint_dir(&mut self, dir: PathBuf) {
+        self.cleanup_checkpoint_dir = Some(dir);
+    }
+
+    fn cleanup_checkpoint_path(&self, table: Table) -> Option<PathBuf> {
+        self.cleanup_checkpoint_dir.as_ref().map(|dir| {
+            dir.join(format!(
+                "cleanup-{}-{}.version",
+                store_key(&self.location),
+                table.label()
+            ))
+        })
     }
 
     /// Read-only view of the `storage_options` the handle was opened with.
@@ -2796,11 +2808,19 @@ impl Handle {
         progress: Option<&OptimizeProgressFn>,
         policy: &MaintenancePolicy,
     ) -> PhaseOutcome {
+        let checkpoint = self.cleanup_checkpoint_path(table);
         let result = self
             .retry_lance(table, || async {
                 let mut guard = self.cached(table).await?.lock().await;
                 let mut dataset = guard.latest_for_write().await?;
-                optimize_table_compact(&mut dataset, table, progress, policy).await?;
+                optimize_table_compact(
+                    &mut dataset,
+                    table,
+                    progress,
+                    policy,
+                    checkpoint.as_deref(),
+                )
+                .await?;
                 guard.replace(dataset);
                 Ok::<_, anyhow::Error>(())
             })
@@ -2999,10 +3019,12 @@ impl Handle {
         self.retry_lance(table, || async {
             let mut guard = self.cached(table).await?.lock().await;
             let dataset = guard.latest().await?;
+            let version = dataset.version_id();
             dataset
                 .cleanup_old_versions(older_than, Some(false), Some(false))
                 .await
                 .with_context(|| format!("cleanup_old_versions failed for {}", table.label()))?;
+            record_cleanup_success(self.cleanup_checkpoint_path(table).as_deref(), version);
             Ok(())
         })
         .await
@@ -3561,6 +3583,7 @@ async fn optimize_table_compact(
     table: Table,
     progress: Option<&OptimizeProgressFn>,
     policy: &MaintenancePolicy,
+    checkpoint: Option<&Path>,
 ) -> Result<()> {
     let stats: Vec<FragmentStat> = dataset
         .get_fragments()
@@ -3643,7 +3666,8 @@ async fn optimize_table_compact(
     // commits rather than paying it every sync (`pond optimize`/`pond copy`
     // keep interval 1). Skipping only delays reclaiming old versions - the next
     // due cleanup sweeps the accumulated backlog - so it is always safe.
-    if cleanup_due(dataset.version_id(), policy.cleanup_interval) {
+    let cleanup_version = dataset.version_id();
+    if cleanup_due(cleanup_version, policy.cleanup_interval, checkpoint) {
         emit(
             progress,
             OptimizeEvent::PhaseStart {
@@ -3665,6 +3689,7 @@ async fn optimize_table_compact(
             .cleanup_old_versions(policy.cleanup_older_than, Some(false), Some(false))
             .await
             .context("cleanup_old_versions failed during index optimize")?;
+        record_cleanup_success(checkpoint, cleanup_version);
         emit(
             progress,
             OptimizeEvent::PhaseDone {
@@ -3745,14 +3770,38 @@ async fn reencode_fragment(dataset: &mut Dataset, fragment_id: u64) -> Result<bo
     Ok(true)
 }
 
-/// Gate for the version-cleanup walk: interval `<= 1` cleans every optimize,
-/// else only on an EXACT multiple - so this PACES cleanup, it does not bound the
-/// gap. The per-run version step varies, and an even step from an odd version
-/// never hits an even interval, so firings can be skipped for long stretches.
-/// Safe anyway: each firing sweeps everything older than the retention window. A
-/// durable bound needs the last-cleaned version persisted per table (follow-up).
-fn cleanup_due(version: u64, interval: u64) -> bool {
-    interval <= 1 || version.is_multiple_of(interval)
+fn cleanup_due(version: u64, interval: u64, checkpoint: Option<&Path>) -> bool {
+    if interval <= 1 {
+        return true;
+    }
+    let Some(path) = checkpoint else {
+        return version.is_multiple_of(interval);
+    };
+    let previous = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok());
+    // Missing, corrupt or regressed state must not indefinitely defer cleanup.
+    previous.is_none_or(|last| version < last || version.saturating_sub(last) >= interval)
+}
+
+fn record_cleanup_success(checkpoint: Option<&Path>, version: u64) {
+    let Some(path) = checkpoint else {
+        return;
+    };
+    if let Err(error) = write_cleanup_checkpoint(path, version) {
+        tracing::warn!(%error, "failed to persist cleanup checkpoint");
+    }
+}
+
+fn write_cleanup_checkpoint(path: &Path, version: u64) -> Result<()> {
+    use std::io::Write;
+
+    let dir = path.parent().context("cleanup checkpoint has no parent")?;
+    std::fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    write!(tmp, "{version}")?;
+    tmp.persist(path)?;
+    Ok(())
 }
 
 /// Indices phase: create absent indexes, then fold trailing fragments into
@@ -7146,34 +7195,35 @@ mod tests {
 
     #[test]
     fn cleanup_due_gates_on_version_interval() {
-        // interval <= 1 always cleans (pond optimize / pond copy / tests).
-        assert!(cleanup_due(0, 1));
-        assert!(cleanup_due(7, 1));
-        assert!(cleanup_due(5, 0));
-        // interval N: only on multiples (the amortized pond sync path).
-        assert!(cleanup_due(0, 8));
-        assert!(cleanup_due(8, 8));
-        assert!(cleanup_due(24, 8));
-        assert!(!cleanup_due(7, 8));
-        assert!(!cleanup_due(9, 8));
-        assert!(!cleanup_due(15, 8));
+        assert!(cleanup_due(0, 1, None));
+        assert!(cleanup_due(7, 1, None));
+        assert!(cleanup_due(5, 0, None));
+        assert!(cleanup_due(8, 8, None));
+        assert!(!cleanup_due(9, 8, None));
+        assert!(!cleanup_due(15, 8, None));
+    }
 
-        // From version 0 with a CONSTANT step `s`, the first firing is after
-        // `interval / gcd(interval, s)` runs. That cadence holds only under both
-        // premises - already on a multiple, and a fixed step - neither of which
-        // a real table guarantees.
-        let runs_to_clean = |step: u64| {
-            (1..)
-                .find(|run| cleanup_due(run * step, DEFAULT_SYNC_CLEANUP_INTERVAL))
-                .unwrap()
-        };
-        assert_eq!(runs_to_clean(3), DEFAULT_SYNC_CLEANUP_INTERVAL);
-        assert_eq!(runs_to_clean(2), DEFAULT_SYNC_CLEANUP_INTERVAL / 2);
-        assert_eq!(runs_to_clean(4), DEFAULT_SYNC_CLEANUP_INTERVAL / 4);
-
-        // The gate needs an exact multiple, so an even step from an odd version
-        // never fires: pacing, not a bound (durable fix: persist last-cleaned).
-        assert!((1..=100).all(|run| !cleanup_due(101 + run * 2, DEFAULT_SYNC_CLEANUP_INTERVAL)));
+    #[test]
+    fn cleanup_checkpoint_survives_restarts_and_skipped_multiples() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("messages.version");
+        assert!(cleanup_due(101, 8, Some(&path)));
+        write_cleanup_checkpoint(&path, 101)?;
+        for version in [103, 105, 107] {
+            assert!(!cleanup_due(version, 8, Some(&path)));
+        }
+        assert!(cleanup_due(109, 8, Some(&path)));
+        // A failed cleanup does not advance the checkpoint.
+        assert!(cleanup_due(111, 8, Some(&path)));
+        write_cleanup_checkpoint(&path, 111)?;
+        assert!(!cleanup_due(115, 8, Some(&path)));
+        assert!(cleanup_due(121, 8, Some(&path)));
+        assert!(cleanup_due(115, 1, Some(&path)));
+        // A replaced store or corrupt checkpoint errs on the side of cleanup.
+        assert!(cleanup_due(2, 8, Some(&path)));
+        std::fs::write(&path, "not a version")?;
+        assert!(cleanup_due(112, 8, Some(&path)));
+        Ok(())
     }
 
     #[test]
