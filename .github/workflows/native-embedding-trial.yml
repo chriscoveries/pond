@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: pond-embedding-trial-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   CARGO_INCREMENTAL: "0"
