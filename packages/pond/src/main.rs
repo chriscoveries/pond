@@ -2522,6 +2522,11 @@ async fn open_store(
         )
         .await?
     };
+    let store = if open_mode == OpenMode::ReadWrite {
+        store.with_cleanup_checkpoint_dir(syncstate::pond_state_dir())
+    } else {
+        store
+    };
     Ok((resolved, store))
 }
 

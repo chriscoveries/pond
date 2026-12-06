@@ -373,6 +373,13 @@ impl Store {
         self
     }
 
+    /// Persist successful cleanup versions in an operator-provided local state directory.
+    #[must_use]
+    pub fn with_cleanup_checkpoint_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.handle.set_cleanup_checkpoint_dir(dir);
+        self
+    }
+
     /// Attach an inline-embed progress observer (see [`IngestEmbedProgress`]).
     #[must_use]
     pub fn with_ingest_embed_progress(mut self, progress: IngestEmbedProgress) -> Self {
