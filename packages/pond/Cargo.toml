@@ -64,11 +64,11 @@ anyhow = "1.0.102"
 arc-swap = "1"
 # ndjson export writer for `pond_sql` (already in the tree via the arrow
 # stack; named directly here for the `LineDelimitedWriter`).
-arrow-json = "58.3"
+arrow-json = "59.2"
 # Already in the tree via the arrow stack; named directly for
 # `filter_record_batch`, used to drop already-present rows from a grown-session
 # copy scan before appending (composite-PK filter, src/sessions.rs).
-arrow-select = "58.3"
+arrow-select = "59.2"
 async-stream = "0.3.6"
 # Already in the tree via datafusion; named directly for the vendored fts()
 # TableProvider in `src/sql.rs` (datafusion's TableProvider trait needs it).
@@ -122,12 +122,12 @@ indicatif = "0.18"
 # which has never linked on Windows. The feature is activated for every
 # non-Windows target via the per-target gate below; Windows builds use a system
 # protoc found via PATH/PROTOC, which is what lance's own Windows CI does.
-lance = { version = "14.0.2" }
-lance-arrow = "14.0.2"
+lance = { version = "=15.0.0" }
+lance-arrow = "=15.0.0"
 # `pond_sql` registers lance's JSON / contains_tokens UDFs on the SQL
 # SessionContext via `lance_datafusion::udf::register_functions`. Already in
 # the tree transitively; named here to reach that one function.
-lance-datafusion = "14.0.2"
+lance-datafusion = "=15.0.0"
 half = { version = "2.1", default-features = false }
 # JSONB decode for the lenient json_get_* UDF shadows in `src/sql.rs` (lance's
 # strict versions abort a whole scan when one row's field is non-scalar).
@@ -136,16 +136,16 @@ half = { version = "2.1", default-features = false }
 # column. It has no features, and its serde_json carries neither preserve_order
 # nor arbitrary_precision, which would flip serde_json behavior crate-wide and
 # change restore output key order - keep it that way.
-lance-jsonb = "14.0.2"
-lance-file = "14.0.2"
-lance-index = "14.0.2"
-lance-io = "14.0.2"
-lance-linalg = "14.0.2"
-lance-namespace = "14.0.2"
-lance-namespace-impls = "14.0.2"
+lance-jsonb = "=15.0.0"
+lance-file = "=15.0.0"
+lance-index = "=15.0.0"
+lance-io = "=15.0.0"
+lance-linalg = "=15.0.0"
+lance-namespace = "=15.0.0"
+lance-namespace-impls = "=15.0.0"
 # Already in the tree via lance-index; named so the FTS stemmer fingerprint
 # can iterate the tokenizer's token stream (`TokenStream::process`).
-lance-tokenizer = "14.0.2"
+lance-tokenizer = "=15.0.0"
 # Memory-mapped, process-shareable row_id -> key map (`src/rowmap.rs`): the file
 # is mmap'd so the OS page cache holds one physical copy across pond instances.
 # Already in the tree via candle/safetensors.
@@ -157,7 +157,7 @@ object_store = { version = "0.14.2", default-features = false }
 # Parquet export writer for `pond_sql`. The only genuinely new compiled
 # crate the SQL tool adds (lance reads/writes its own format, not parquet).
 # `arrow` feature only; results are written uncompressed via `ArrowWriter`.
-parquet = { version = "58.3", default-features = false, features = ["arrow"] }
+parquet = { version = "59.2", default-features = false, features = ["arrow"] }
 rmcp = { version = "3.5.1", features = ["transport-io", "transport-streamable-http-server"] }
 # Already in the tree via lance-table (`IndexMetadata::fragment_bitmap`); named
 # directly so the address-domain staleness probe can compare fragment bitmaps
@@ -217,7 +217,7 @@ socket2 = "0.6.3"
 # per-target, but target-specific dependency tables merge, so re-declaring
 # lance here adds the feature only for the targets this cfg selects.
 [target.'cfg(not(windows))'.dependencies]
-lance = { version = "14.0.2", features = ["protoc"] }
+lance = { version = "=15.0.0", features = ["protoc"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 candle-core = { version = "0.10", features = ["metal"] }
@@ -225,6 +225,8 @@ candle-nn = { version = "0.10", features = ["metal"] }
 candle-transformers = { version = "0.10", features = ["metal"] }
 
 [features]
+# Experimental native compression for JSONB on newly created stores.
+json-zstd = []
 cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
 # Gates the pondw bin (see [[bin]] above). The Windows dist build enables it;
 # nothing else should.
