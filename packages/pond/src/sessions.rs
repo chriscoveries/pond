@@ -5636,7 +5636,11 @@ pub fn init_embedding_dim(dim: usize) {
 /// index and compaction commits, the writer fence) can still run it.
 pub(crate) fn write_params_for_create() -> WriteParams {
     WriteParams {
-        data_storage_version: Some(LanceFileVersion::V2_1),
+        data_storage_version: Some(if cfg!(feature = "json-zstd-wide") {
+            LanceFileVersion::V2_2
+        } else {
+            LanceFileVersion::V2_1
+        }),
         enable_v2_manifest_paths: true,
         enable_stable_row_ids: true,
         auto_cleanup: Some(AutoCleanupParams {
@@ -5912,7 +5916,7 @@ pub(crate) fn part_schema() -> Arc<Schema> {
         Field::new("call_id", DataType::Utf8, true),
         Field::new("is_failure", DataType::Boolean, true),
         json_field("variant_data", false),
-        legacy_blob_field("data", true),
+        part_blob_field("data", true),
         json_field("options", false),
     ]))
 }
@@ -6387,9 +6391,8 @@ fn parts_chunk(
     options: &[Vec<u8>],
 ) -> Result<RecordBatch> {
     let schema = part_schema();
-    // Legacy blob (`legacy_blob_field`) is a plain LargeBinary; the URL
-    // variant is stored as UTF-8 bytes and recovered through `variant_data`'s
-    // `data_kind = "url"` discriminator (see `file_data_from_blob`).
+    // Keep URL values as stored UTF-8 bytes in both blob layouts, rather than
+    // turning them into external references that may fetch remote content.
     let blob_payloads: Vec<Option<&[u8]>> = parts
         .iter()
         .map(|part| match &part.kind {
@@ -6406,7 +6409,18 @@ fn parts_chunk(
             | PartKind::ToolApprovalResponse { .. } => None,
         })
         .collect();
-    let blob_array = LargeBinaryArray::from_iter(blob_payloads);
+    let blob_array: ArrayRef = if cfg!(feature = "json-zstd-wide") {
+        let mut builder = lance::blob::BlobArrayBuilder::new(blob_payloads.len());
+        for payload in &blob_payloads {
+            match payload {
+                Some(bytes) => builder.push_bytes(bytes)?,
+                None => builder.push_null()?,
+            }
+        }
+        builder.finish()?
+    } else {
+        Arc::new(LargeBinaryArray::from_iter(blob_payloads))
+    };
 
     let mut tool_names: Vec<Option<&str>> = Vec::with_capacity(parts.len());
     let mut call_ids: Vec<Option<&str>> = Vec::with_capacity(parts.len());
@@ -6460,7 +6474,7 @@ fn parts_chunk(
             Arc::new(LargeBinaryArray::from_iter_values(
                 variant_data.iter().map(Vec::as_slice),
             )),
-            Arc::new(blob_array),
+            blob_array,
             Arc::new(LargeBinaryArray::from_iter_values(
                 options.iter().map(Vec::as_slice),
             )),
@@ -6797,13 +6811,11 @@ fn primary_field(name: &str, data_type: DataType, nullable: bool) -> Field {
     )
 }
 
-// Legacy blob storage (`LargeBinary` + `lance-encoding:blob=true`), which is why
-// `write_params_for_create` pins file format 2.1: at >= 2.2 Lance 13+ silently
-// stores this column as Blob v2 (`Struct<data, uri>`), a shape pond's parts
-// read/write paths and `.pond` archives do not expect, and the first 2.2 write
-// sets the sticky mixed-versions manifest flag that Lance 11 readers refuse.
-// The move to Blob v2 is the deferred item in spec.md section 9.
-fn legacy_blob_field(name: &str, nullable: bool) -> Field {
+// Blob v2 is used only by the fresh-store 2.2 trial.
+fn part_blob_field(name: &str, nullable: bool) -> Field {
+    if cfg!(feature = "json-zstd-wide") {
+        return lance::blob::blob_field(name, nullable);
+    }
     Field::new(name, DataType::LargeBinary, nullable).with_metadata(
         [(lance_arrow::BLOB_META_KEY.to_owned(), "true".to_owned())]
             .into_iter()
@@ -6814,11 +6826,21 @@ fn legacy_blob_field(name: &str, nullable: bool) -> Field {
 // Keep the JSON extension metadata and the stable 2.1 file format.
 // The larger window is experimental: 2.1 ignores binary hints >= 32 KiB.
 fn json_field(name: &str, nullable: bool) -> Field {
-    if cfg!(feature = "json-zstd") {
+    if cfg!(feature = "json-zstd-wide") {
+        wide_json_field(name, nullable)
+    } else if cfg!(feature = "json-zstd") {
         json_field_encoding(name, nullable, Some("zstd"), Some(16_384))
     } else {
         lance_arrow::json::json_field(name, nullable)
     }
+}
+
+fn wide_json_field(name: &str, nullable: bool) -> Field {
+    let mut field = json_field_encoding(name, nullable, Some("zstd"), Some(2 * 1024 * 1024));
+    let mut metadata = field.metadata().clone();
+    metadata.insert("lance-encoding:structural-encoding".to_owned(), "miniblock".to_owned());
+    field.set_metadata(metadata);
+    field
 }
 
 fn json_field_encoding(
@@ -6857,13 +6879,27 @@ mod json_compression_trial {
             );
             assert_eq!(
                 field.metadata().get("lance-encoding:minichunk-size").map(String::as_str),
-                Some("16384")
+                Some(if cfg!(feature = "json-zstd-wide") { "2097152" } else { "16384" })
             );
         }
         assert_eq!(
             write_params_for_create().data_storage_version,
-            Some(LanceFileVersion::V2_1)
+            Some(if cfg!(feature = "json-zstd-wide") {
+                LanceFileVersion::V2_2
+            } else {
+                LanceFileVersion::V2_1
+            })
         );
+        if cfg!(feature = "json-zstd-wide") {
+            assert_eq!(
+                field.metadata().get("lance-encoding:structural-encoding").map(String::as_str),
+                Some("miniblock")
+            );
+            assert_eq!(
+                part_schema().field_with_name("data").expect("data field").data_type(),
+                lance::blob::blob_field("data", true).data_type()
+            );
+        }
     }
 
     // Set POND_JSON_BENCH_INPUT to local, sanitized JSONL. Each line is one JSON value.
@@ -6912,20 +6948,27 @@ mod json_compression_trial {
             ("zstd-16k", Some("zstd"), Some(16_384)),
             ("zstd-24k", Some("zstd"), Some(24_576)),
             ("fsst-16k", Some("fsst"), Some(16_384)),
+            ("wide-zstd-2m", Some("zstd"), Some(2 * 1024 * 1024)),
         ];
         let mut baseline = 0;
         for (label, codec, chunk) in modes {
             let path = temp.path().join(label);
-            let schema = Arc::new(Schema::new(vec![
-                json_field_encoding("variant_data", false, codec, chunk),
-            ]));
+            let wide = label == "wide-zstd-2m";
+            let schema = Arc::new(Schema::new(vec![if wide {
+                wide_json_field("variant_data", false)
+            } else {
+                json_field_encoding("variant_data", false, codec, chunk)
+            }]));
             let batch = RecordBatch::try_new(schema.clone(), vec![array.clone()])?;
             let reader = RecordBatchIterator::new([Ok(batch)], schema);
             let started = std::time::Instant::now();
             let dataset = Dataset::write(
                 reader,
                 path.to_str().context("non-UTF-8 scratch path")?,
-                Some(write_params_for_create()),
+                Some(WriteParams {
+                    data_storage_version: Some(if wide { LanceFileVersion::V2_2 } else { LanceFileVersion::V2_1 }),
+                    ..write_params_for_create()
+                }),
             ).await?;
             let write_ms = started.elapsed().as_millis();
             let take_started = std::time::Instant::now();

@@ -227,6 +227,8 @@ candle-transformers = { version = "0.10", features = ["metal"] }
 [features]
 # Experimental native compression for JSONB on newly created stores.
 json-zstd = []
+# Fresh scratch stores only: stable Lance 2.2 and wide Zstd miniblocks.
+json-zstd-wide = ["json-zstd"]
 cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
 # Gates the pondw bin (see [[bin]] above). The Windows dist build enables it;
 # nothing else should.
