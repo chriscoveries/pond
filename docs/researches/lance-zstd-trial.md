@@ -15,7 +15,7 @@ cargo test --locked -p pond-db --lib --features json-zstd json_compression_keeps
 cargo test --locked --release -p pond-db --lib --features json-zstd json_compression_storage_trial -- --ignored --nocapture
 ```
 
-For a meaningful estimate, use a local representative JSONL sample of stored JSONB values (decoded to JSON text, one JSON value per line). The benchmark compares baseline, default Zstd, 16 KiB and 24 KiB Zstd, and FSST. It records data-file bytes, write and full scan/verification timings, and checks every value. The built-in synthetic fixture contains repetitive tool output and varied less-compressible content and is useful for smoke testing, not a forecast of production storage. Never upload private agent logs to CI.
+For a meaningful estimate, use a local representative JSONL sample of stored JSONB values (decoded to JSON text, one JSON value per line). The benchmark compares baseline, default Zstd, 16 KiB and 24 KiB Zstd, and FSST. It records data-file bytes, write time, three individual point reads (verified against the original values), and full scan/verification timings. It checks every value. The built-in synthetic fixture contains repetitive tool output and varied less-compressible content and is useful for smoke testing, not a forecast of production storage. Never upload private agent logs to CI.
 
 ## Scratch S3 trial
 
@@ -23,7 +23,7 @@ Build both baseline and trial binaries from the same commit (without and with `-
 
 Existing stores are not automatically migrated by this PR. Keep their writers on the old version during testing. After validation, assess a separate explicit metadata change + re-encode plan using Lance's native APIs or a verified scratch copy. Preserve the JSON extension, schema, row IDs, and retention guarantees. Do not blindly rewrite or delete production data. Report live data/index bytes separately from historical versions. A large storage benefit is a target, not an established outcome.
 
-The 15.0.0 release includes breaking transaction/index/compaction API changes. Resolve compilation and integration regressions before any merge or mixed-version writer deployment. Regenerate and review Cargo.lock from CI, run full upstream gates, and keep the upgrade independently reviewable from the earlier embedding stack.
+The 15.0.0 release includes breaking transaction/index/compaction API changes. Resolve compilation and integration regressions before any merge or mixed-version writer deployment. The CI-generated Cargo.lock has been committed with its exact runner-verified Git hash. Review the dependency diff, run full upstream gates, and keep the upgrade independently reviewable from the earlier embedding stack.
 
 References:
 - https://github.com/lance-format/lance/releases/tag/v15.0.0

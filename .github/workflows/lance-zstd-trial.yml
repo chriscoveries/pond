@@ -28,7 +28,7 @@ jobs:
       - name: Resolve Lance 15 dependency graph
         run: |
           rustc --version
-          cargo metadata --format-version 1 --features pond-db/json-zstd > /tmp/pond-metadata.json
+          cargo metadata --locked --format-version 1 --features pond-db/json-zstd > /tmp/pond-metadata.json
           cargo tree -p pond-db --features json-zstd -d > /tmp/pond-duplicates.txt
       - name: Format trial code
         run: |
@@ -42,8 +42,9 @@ jobs:
             /tmp/pond-duplicates.txt
             /tmp/pond-format.patch
           retention-days: 7
-      - name: Compile trial
-        run: cargo check --locked -p pond-db --features json-zstd
+      - name: Compile trial and all test targets
+        run: |
+          cargo check --locked -p pond-db --all-targets --features json-zstd
       - name: Test JSON field and storage format
         run: cargo test --locked -p pond-db --lib --features json-zstd json_compression_keeps_extension_and_stable_format
       - name: Compare compression modes and verify round-trip

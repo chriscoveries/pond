@@ -6928,6 +6928,21 @@ mod json_compression_trial {
                 Some(write_params_for_create()),
             ).await?;
             let write_ms = started.elapsed().as_millis();
+            let take_started = std::time::Instant::now();
+            let sample = [values.len() - 1, 0, values.len() / 2];
+            for index in sample {
+                let projection = ProjectionRequest::from_columns(
+                    ["variant_data"],
+                    dataset.schema(),
+                );
+                let batch = dataset.take(&[index as u64], projection).await?;
+                assert_eq!(batch.num_rows(), 1);
+                let json = json_column(&batch, "variant_data", 0)?
+                    .context("unexpected null point read")?;
+                let value: Value = serde_json::from_slice(&json)?;
+                assert_eq!(value, values[index], "{label} point row {index}");
+            }
+            let take_us = take_started.elapsed().as_micros();
             let bytes = walkdir::WalkDir::new(path.join("data"))
                 .into_iter()
                 .collect::<std::result::Result<Vec<_>, _>>()?
@@ -6957,7 +6972,7 @@ mod json_compression_trial {
                 baseline = bytes;
             }
             eprintln!(
-                "{label}: rows={} JSONB_bytes={raw_bytes} data_file_bytes={bytes} baseline_ratio={:.3} write_ms={write_ms} scan_verify_ms={read_ms}",
+                "{label}: rows={} JSONB_bytes={raw_bytes} data_file_bytes={bytes} baseline_ratio={:.3} write_ms={write_ms} three_point_reads_us={take_us} scan_verify_ms={read_ms}",
                 values.len(), baseline as f64 / bytes as f64
             );
         }
