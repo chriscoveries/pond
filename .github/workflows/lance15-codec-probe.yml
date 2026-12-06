@@ -53,6 +53,13 @@ jobs:
               ("2.2","miniblock_zstd64k","zstd",3,65536),
               ("2.2","miniblock_zstd128k","zstd",3,131072),
               ("2.2","miniblock_zstd256k","zstd",3,262144),
+              ("2.2","miniblock_zstd512k","zstd",3,524288),
+              ("2.2","miniblock_zstd1m","zstd",3,1048576),
+              ("2.2","miniblock_zstd2m","zstd",3,2097152),
+              ("2.2","miniblock_zstd4m","zstd",3,4194304),
+              ("2.2","miniblock_zstd1m_l9","zstd",9,1048576),
+              ("2.2","miniblock_zstd2m_l9","zstd",9,2097152),
+              ("2.2","miniblock_fsst256k","fsst",None,262144),
           ]
           expected = [json.loads(v) for v in values]
           baselines = {}
