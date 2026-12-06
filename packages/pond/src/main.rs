@@ -18,7 +18,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use pond::{
     PROTOCOL_VERSION, adapter,
     config::{self, Config, DEFAULT_CONFIG_TOML},
-    embed::{BatchProgress, CandleEmbedder, EmbedSummary, EmbedWorker, Embedder, LazyEmbedder},
+    embed::{BatchProgress, EmbedSummary, EmbedWorker, Embedder, LazyEmbedder, load_configured},
     handlers::{self, IngestSummary, SessionOutcome, SyncEvent, SyncStatus},
     sessions::{
         EmbeddingProgress, LanceArchiveCounts, LanceArchiveExport, LanceArchiveImport,
@@ -1797,7 +1797,13 @@ async fn run() -> anyhow::Result<()> {
             // a read-write open, the inline embed-at-ingest path (the store),
             // so the model loads once. Constructing it loads nothing; with
             // embedding disabled it is never attached, so no path can reach a model.
-            let embedder = Arc::new(LazyEmbedder::candle());
+            if pond::embed::embeddings_enabled()
+                && pond::embed::is_remote_model(pond::embed::model_id())
+                && open_mode == OpenMode::ReadWrite
+            {
+                bail!("remote embeddings are backfill/read-only search only; disable embeddings for writable serve");
+            }
+            let embedder = Arc::new(LazyEmbedder::configured());
             let opened = open_store(storage_path.clone(), &config, true, true, open_mode).await;
             let opened = if open_mode == OpenMode::ReadOnly {
                 opened.context(MCP_OPEN_FAILED)
@@ -1867,7 +1873,7 @@ async fn run() -> anyhow::Result<()> {
             // Lazy: idle `pond mcp` instances in every Claude Code session stay
             // light. The model loads once per process, on the first vector-arm
             // `pond_search`; the read-only store never ingests, so it holds none.
-            let embedder = Arc::new(LazyEmbedder::candle());
+            let embedder = Arc::new(LazyEmbedder::configured());
             let store = Arc::new(
                 open_store(storage_path, &config, true, true, OpenMode::ReadOnly)
                     .await
@@ -1897,7 +1903,7 @@ async fn run() -> anyhow::Result<()> {
             let loaded = Config::load(config_path(config))?;
             let (_, store) =
                 open_store(storage_path, &loaded, false, true, OpenMode::ReadWrite).await?;
-            let embedder = LazyEmbedder::candle();
+            let embedder = LazyEmbedder::configured();
             let request = SearchRequest {
                 protocol_version: PROTOCOL_VERSION,
                 namespace: Some(namespace),
@@ -4664,7 +4670,10 @@ async fn run_sync_stages(
     // embedding disabled none of it is wired, so ingest writes null vectors.
     let mut store = store;
     if pond::embed::embeddings_enabled() {
-        let embedder = Arc::new(LazyEmbedder::candle());
+        if pond::embed::is_remote_model(pond::embed::model_id()) {
+            bail!("remote embeddings are backfill only; sync with embeddings disabled, then run optimize --only embed explicitly");
+        }
+        let embedder = Arc::new(LazyEmbedder::configured());
         store = store
             .with_embedder(embedder.clone())
             .with_ingest_embed_progress(pond::sessions::IngestEmbedProgress(Arc::new({
@@ -5845,6 +5854,10 @@ async fn run_embed_stage_with_limit(
     // Model-swap detection via a LIMIT-1 read of any embedded row's model id,
     // not the full-column `stale_embedding_count` scan that ran every sync (the
     // single-active-model invariant makes one row representative).
+    let remote = pond::embed::is_remote_model(pond::embed::model_id());
+    if remote && store.stale_embedding_count().await? > 0 {
+        bail!("remote backfill requires a scratch store without vectors from a different model; existing vectors remain untouched");
+    }
     let swapped = store.embedding_model_swapped().await?;
     if swapped {
         if !force {
@@ -5878,7 +5891,7 @@ async fn run_embed_stage_with_limit(
         return Ok(EmbedSummary::default());
     }
 
-    let embedder = CandleEmbedder::load()?;
+    let embedder = load_configured()?;
     let device = embedder.device().to_owned();
     let bar = ProgressBar::with_draw_target(
         Some(bar_total as u64),
@@ -5917,6 +5930,10 @@ async fn run_embed_stage_with_limit(
                 progress_glyphs(pos, len, 24),
             ));
         });
+    if remote {
+        let batch = embedder.preferred_batch_size();
+        worker = worker.with_batch_size(batch).with_sort_window(batch * 4);
+    }
     if force {
         worker = worker.include_stale();
     }

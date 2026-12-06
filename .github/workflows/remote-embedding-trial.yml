@@ -1,0 +1,26 @@
+name: Remote embedding trial
+
+on:
+  push:
+    branches: [experiment/pond-05-remote-embeddings]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: cargo metadata --locked --format-version 1 > /tmp/pond-metadata.json
+      - run: cargo fmt --all
+      - run: cargo check --locked -p pond-db
+      - run: cargo test --locked -p pond-db --lib embed::remote::tests

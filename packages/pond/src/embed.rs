@@ -34,6 +34,9 @@ use tokio_stream::StreamExt;
 
 use crate::sessions::{EmbeddedMessage, PendingMessage, Store, embedding_dim};
 
+mod remote;
+pub use remote::{is_remote_model, validate_remote_dimensions};
+
 /// e5's training context. The tokenizer truncates input past it before
 /// inference - one message, one vector, bounded embed cost.
 pub(crate) const MAX_TOKENS: usize = 512;
@@ -228,6 +231,11 @@ impl LazyEmbedder {
         Self::with_loader(Arc::new(|| {
             Ok(Arc::new(CandleEmbedder::load()?) as Arc<dyn Embedder>)
         }))
+    }
+
+    /// Resolve the explicitly configured embedding provider on first use.
+    pub fn configured() -> Self {
+        Self::with_loader(Arc::new(load_configured))
     }
 
     /// Build a `LazyEmbedder` from an explicit loader. Used by the bench
@@ -426,9 +434,9 @@ pub(crate) fn embed_passages(
     for chunk in order.chunks(batch_size.max(1)) {
         let batch = chunk
             .iter()
-            .map(|&index| format_passage(texts[index]))
+            .map(|&index| texts[index].to_owned())
             .collect::<Vec<_>>();
-        let vectors = backend.embed(&batch)?;
+        let vectors = backend.embed_documents(&batch)?;
         if vectors.len() != chunk.len() {
             return Err(anyhow!(
                 "backend returned {} vectors for {} messages",
@@ -458,6 +466,47 @@ pub trait Embedder: Send + Sync {
     /// Embed a batch of texts. The returned vectors are L2-normalized and
     /// [`embedding_dim`] long, one per input.
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
+
+    fn embed_queries(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.embed(&texts.iter().map(|text| format_query(text)).collect::<Vec<_>>())
+    }
+
+    fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.embed(&texts.iter().map(|text| format_passage(text)).collect::<Vec<_>>())
+    }
+
+    fn preferred_batch_size(&self) -> usize {
+        DEFAULT_BATCH_SIZE
+    }
+}
+
+impl Embedder for Arc<dyn Embedder> {
+    fn device(&self) -> &str {
+        self.as_ref().device()
+    }
+
+    fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.as_ref().embed(texts)
+    }
+
+    fn embed_queries(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.as_ref().embed_queries(texts)
+    }
+
+    fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.as_ref().embed_documents(texts)
+    }
+
+    fn preferred_batch_size(&self) -> usize {
+        self.as_ref().preferred_batch_size()
+    }
+}
+
+pub fn load_configured() -> Result<Arc<dyn Embedder>> {
+    if is_remote_model(model_id()) {
+        return Ok(Arc::new(remote::RemoteEmbedder::load(model_id(), embedding_dim())?));
+    }
+    Ok(Arc::new(CandleEmbedder::load()?))
 }
 
 /// Outcome of an [`EmbedWorker::run`] pass.

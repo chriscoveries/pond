@@ -1036,6 +1036,7 @@ impl EmbeddingsConfig {
         if self.dim == 0 {
             bail!("embeddings.dim must be positive; got {}", self.dim);
         }
+        crate::embed::validate_remote_dimensions(&self.model, self.dim)?;
         Ok(())
     }
 
