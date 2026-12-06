@@ -1,0 +1,27 @@
+name: Lance 15 lock review
+on:
+  push:
+    branches: [experiment/pond-04-lock-review]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Read generated lockfile
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 47687687727 -R chriscoveries/pond -n lance15-lock-review -D "$RUNNER_TEMP/pond-lock"
+          lock="$(find "$RUNNER_TEMP/pond-lock" -type f -name Cargo.lock -print -quit)"
+          test -n "$lock"
+          cp "$lock" Cargo.lock
+          printf 'LOCK_BLOB_SHA=%s\n' "$(git hash-object Cargo.lock)"
+          echo 'LOCK_DIFF_BEGIN'
+          git diff --no-ext-diff --no-color -- Cargo.lock
+          echo 'LOCK_DIFF_END'
