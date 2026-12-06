@@ -196,6 +196,7 @@ toml_edit = "0.25"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 url = "2.5"
+ureq = { version = "=3.3.0", default-features = false, features = ["json", "rustls"] }
 uuid = { version = "1.23", features = ["v7"] }
 walkdir = "2.5"
 # Ingest host provenance stamp (`options.pond`, src/sessions.rs). Already in

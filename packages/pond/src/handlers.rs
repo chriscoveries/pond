@@ -1169,7 +1169,7 @@ mod search_handler {
 
     use crate::{
         Clock, SystemClock,
-        embed::{Embedder, LazyEmbedder, format_query},
+        embed::{Embedder, LazyEmbedder},
         sessions::{MessageKey, MessageMeta, SearchHit, Store},
         substrate::{Predicate, ScalarValue},
         wire::{
@@ -1544,6 +1544,13 @@ mod search_handler {
                 }),
             ));
         }
+        if crate::embed::is_remote_model(crate::embed::model_id())
+            && store.stale_embedding_count().await.map_err(map_storage)? > 0
+        {
+            return Err(map_error(crate::Error::internal(
+                "remote vector search refused: store contains a different embedding model",
+            )));
+        }
         let has = store.has_embeddings().await.map_err(map_storage)?;
         Ok(if has {
             SearchMode::Vector
@@ -1810,12 +1817,11 @@ mod search_handler {
     }
 
     fn embed_query(embedder: &dyn Embedder, query: &str) -> Result<Vec<f32>, ErrorEnvelope> {
-        let prompt = format_query(query);
         // Model inference is synchronous and CPU-bound; `block_in_place` keeps
         // it from stalling other tasks on the async worker thread. (Requires a
         // multi-threaded runtime - see `pond_search`.)
         let vectors =
-            tokio::task::block_in_place(|| embedder.embed(&[prompt])).map_err(|error_value| {
+            tokio::task::block_in_place(|| embedder.embed_queries(&[query.to_owned()])).map_err(|error_value| {
                 map_error(crate::Error::internal(format!(
                     "failed to embed query: {error_value}"
                 )))
