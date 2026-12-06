@@ -230,6 +230,11 @@ impl LazyEmbedder {
         }))
     }
 
+    /// Use the configured model in every production entry point.
+    pub fn configured() -> Self {
+        Self::with_loader(Arc::new(load_configured))
+    }
+
     /// Build a `LazyEmbedder` from an explicit loader. Used by the bench
     /// harness to override the idle threshold; production callers use
     /// [`Self::candle`].
@@ -337,6 +342,8 @@ impl LazyEmbedder {
 /// storage and ~halving model RSS.
 pub const DEFAULT_MODEL_ID: &str = "intfloat/multilingual-e5-small";
 
+pub const HINDSIGHT_MODEL_ID: &str = "hindsight-ai/hs-embed-1";
+
 /// Process-wide model id, seeded once at startup from `[embeddings].model` via
 /// [`init_model_id`]. `OnceLock` (not `const`) so a temporary config file can
 /// pick e5-small / e5-large for an experiment without touching every call site.
@@ -426,7 +433,7 @@ pub(crate) fn embed_passages(
     for chunk in order.chunks(batch_size.max(1)) {
         let batch = chunk
             .iter()
-            .map(|&index| format_passage(texts[index]))
+            .map(|&index| backend.passage_text(texts[index]))
             .collect::<Vec<_>>();
         let vectors = backend.embed(&batch)?;
         if vectors.len() != chunk.len() {
@@ -458,6 +465,109 @@ pub trait Embedder: Send + Sync {
     /// Embed a batch of texts. The returned vectors are L2-normalized and
     /// [`embedding_dim`] long, one per input.
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
+
+    fn query_text(&self, text: &str) -> String {
+        format_query(text)
+    }
+
+    fn passage_text(&self, text: &str) -> String {
+        format_passage(text)
+    }
+}
+
+impl Embedder for Arc<dyn Embedder> {
+    fn device(&self) -> &str {
+        self.as_ref().device()
+    }
+
+    fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.as_ref().embed(texts)
+    }
+
+    fn query_text(&self, text: &str) -> String {
+        self.as_ref().query_text(text)
+    }
+
+    fn passage_text(&self, text: &str) -> String {
+        self.as_ref().passage_text(text)
+    }
+}
+
+/// Select the backend from the same model id stamped on the stored vectors.
+pub fn load_configured() -> Result<Arc<dyn Embedder>> {
+    if model_id() == HINDSIGHT_MODEL_ID {
+        #[cfg(feature = "candding-hindsight")]
+        {
+            return Ok(Arc::new(HindsightEmbedder::load()?));
+        }
+        #[cfg(not(feature = "candding-hindsight"))]
+        {
+            return Err(anyhow!(
+                "Hindsight requires a build with --features candding-hindsight"
+            ));
+        }
+    }
+    Ok(Arc::new(CandleEmbedder::load()?))
+}
+
+#[cfg(feature = "candding-hindsight")]
+struct HindsightEmbedder {
+    model: candding::TextEmbedding,
+    device: &'static str,
+}
+
+#[cfg(feature = "candding-hindsight")]
+impl HindsightEmbedder {
+    fn load() -> Result<Self> {
+        use candding::{DType, Device, Family, ModelDescriptor, Pooling, TextEmbedding};
+
+        if embedding_dim() != 384 {
+            return Err(anyhow!("Hindsight requires [embeddings].dim = 384"));
+        }
+        let device = candding::device::auto().map_err(|e| anyhow!("select Hindsight device: {e}"))?;
+        let (label, dtype) = match &device {
+            Device::Cpu => ("cpu", DType::F32),
+            Device::Metal(_) => ("metal", DType::F16),
+            Device::Cuda(_) => ("cuda", DType::F16),
+        };
+        let descriptor =
+            ModelDescriptor::new(HINDSIGHT_MODEL_ID, Family::ModernBert, 384, Pooling::Mean);
+        // Keep the existing 512-token ingestion budget until long-context peak RSS is measured.
+        let model = TextEmbedding::builder(HINDSIGHT_MODEL_ID)
+            .descriptor(descriptor)
+            .device(device)
+            .dtype(dtype)
+            .normalize(true)
+            .max_length(MAX_TOKENS)
+            .build()
+            .map_err(|e| anyhow!("load Hindsight through Candding: {e}"))?;
+        if model.dim() != embedding_dim() {
+            return Err(anyhow!("Hindsight output dimension mismatch: {}", model.dim()));
+        }
+        tracing::info!(model = HINDSIGHT_MODEL_ID, device = label, "loaded embedding model");
+        Ok(Self { model, device: label })
+    }
+}
+
+#[cfg(feature = "candding-hindsight")]
+impl Embedder for HindsightEmbedder {
+    fn device(&self) -> &str {
+        self.device
+    }
+
+    fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.model
+            .embed(texts, Some(DEFAULT_BATCH_SIZE))
+            .map_err(|e| anyhow!("Hindsight inference: {e}"))
+    }
+
+    fn query_text(&self, text: &str) -> String {
+        text.to_owned()
+    }
+
+    fn passage_text(&self, text: &str) -> String {
+        text.to_owned()
+    }
 }
 
 /// Outcome of an [`EmbedWorker::run`] pass.
@@ -680,6 +790,35 @@ impl<'a, B: Embedder> EmbedWorker<'a, B> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    #[cfg(feature = "candding-hindsight")]
+    #[test]
+    #[ignore = "downloads model weights; run explicitly on CPU, Metal and CUDA"]
+    fn hindsight_native_smoke() {
+        let backend = HindsightEmbedder::load().expect("load Hindsight model");
+        if let Ok(expected) = std::env::var("POND_EXPECT_DEVICE") {
+            assert_eq!(backend.device(), expected);
+        }
+        eprintln!("Hindsight device: {}", backend.device());
+        let query = "How do I configure a Rust compiler?";
+        assert_eq!(backend.query_text(query), query);
+        assert_eq!(backend.passage_text(query), query);
+        let docs = [
+            "Install Rust with rustup and configure the compiler toolchain.",
+            "A mango is a tropical fruit.",
+        ];
+        let vectors = embed_passages(&backend, &docs, 32, |_| {}).unwrap();
+        let q = backend.embed(&[backend.query_text(query)]).unwrap();
+        assert_eq!(vectors.len(), 2);
+        for v in vectors.iter().chain(q.iter()) {
+            assert_eq!(v.len(), 384);
+            assert!(v.iter().all(|x| x.is_finite()));
+            let norm = v.iter().map(|x| x * x).sum::<f32>();
+            assert!((norm - 1.0).abs() < 0.01, "norm={norm}");
+        }
+        let cosine = |v: &[f32]| q[0].iter().zip(v).map(|(a, b)| a * b).sum::<f32>();
+        assert!(cosine(&vectors[0]) > cosine(&vectors[1]));
+    }
 
     #[test]
     fn e5_prefixes_apply_the_asymmetric_retrieval_pair() {

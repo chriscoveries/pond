@@ -18,7 +18,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use pond::{
     PROTOCOL_VERSION, adapter,
     config::{self, Config, DEFAULT_CONFIG_TOML},
-    embed::{BatchProgress, CandleEmbedder, EmbedSummary, EmbedWorker, Embedder, LazyEmbedder},
+    embed::{BatchProgress, EmbedSummary, EmbedWorker, Embedder, LazyEmbedder, load_configured},
     handlers::{self, IngestSummary, SessionOutcome, SyncEvent, SyncStatus},
     sessions::{
         EmbeddingProgress, LanceArchiveCounts, LanceArchiveExport, LanceArchiveImport,
@@ -1797,7 +1797,7 @@ async fn run() -> anyhow::Result<()> {
             // a read-write open, the inline embed-at-ingest path (the store),
             // so the model loads once. Constructing it loads nothing; with
             // embedding disabled it is never attached, so no path can reach a model.
-            let embedder = Arc::new(LazyEmbedder::candle());
+            let embedder = Arc::new(LazyEmbedder::configured());
             let opened = open_store(storage_path.clone(), &config, true, true, open_mode).await;
             let opened = if open_mode == OpenMode::ReadOnly {
                 opened.context(MCP_OPEN_FAILED)
@@ -1867,7 +1867,7 @@ async fn run() -> anyhow::Result<()> {
             // Lazy: idle `pond mcp` instances in every Claude Code session stay
             // light. The model loads once per process, on the first vector-arm
             // `pond_search`; the read-only store never ingests, so it holds none.
-            let embedder = Arc::new(LazyEmbedder::candle());
+            let embedder = Arc::new(LazyEmbedder::configured());
             let store = Arc::new(
                 open_store(storage_path, &config, true, true, OpenMode::ReadOnly)
                     .await
@@ -1897,7 +1897,7 @@ async fn run() -> anyhow::Result<()> {
             let loaded = Config::load(config_path(config))?;
             let (_, store) =
                 open_store(storage_path, &loaded, false, true, OpenMode::ReadWrite).await?;
-            let embedder = LazyEmbedder::candle();
+            let embedder = LazyEmbedder::configured();
             let request = SearchRequest {
                 protocol_version: PROTOCOL_VERSION,
                 namespace: Some(namespace),
@@ -4664,7 +4664,7 @@ async fn run_sync_stages(
     // embedding disabled none of it is wired, so ingest writes null vectors.
     let mut store = store;
     if pond::embed::embeddings_enabled() {
-        let embedder = Arc::new(LazyEmbedder::candle());
+        let embedder = Arc::new(LazyEmbedder::configured());
         store = store
             .with_embedder(embedder.clone())
             .with_ingest_embed_progress(pond::sessions::IngestEmbedProgress(Arc::new({
@@ -5878,7 +5878,7 @@ async fn run_embed_stage_with_limit(
         return Ok(EmbedSummary::default());
     }
 
-    let embedder = CandleEmbedder::load()?;
+    let embedder = load_configured()?;
     let device = embedder.device().to_owned();
     let bar = ProgressBar::with_draw_target(
         Some(bar_total as u64),

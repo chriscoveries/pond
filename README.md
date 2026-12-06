@@ -92,6 +92,29 @@ Pond is the storage and retrieval layer that sits underneath. Every adapter is a
 
 The v1 surface includes: full CLI, HTTP+JSON and MCP transports, search over three Lance datasets, opt-in `intfloat/multilingual-e5-small` embeddings at FP16 weights (Metal on macOS, CUDA opt-in, CPU fallback), and local-FS / S3 / GCS / Azure backends through Lance's `object_store` integration.
 
+### Experimental Hindsight embeddings (fork)
+
+The `candding-hindsight` Cargo feature adds `hindsight-ai/hs-embed-1` as an opt-in native backend. E5 remains the default. The new backend uses mean pooling, unit-normalized 384-dimensional vectors, and raw text without E5 prefixes. The first experiment retains the 512-token cap and 32-message batch size to bound memory.
+
+```sh
+cargo build --release -p pond --features candding-hindsight
+# NVIDIA CUDA build:
+cargo build --release -p pond --features candding-hindsight,cuda
+# Run on the actual CPU/Metal/CUDA hardware; set expected device to prevent silent fallback:
+POND_EXPECT_DEVICE=cpu cargo test -p pond --lib --features candding-hindsight hindsight_native_smoke -- --ignored --nocapture
+```
+
+Apple Silicon uses the existing macOS Metal feature selection. To test it, set `POND_EXPECT_DEVICE=metal`; for NVIDIA set `POND_EXPECT_DEVICE=cuda` and include the `cuda` feature in the test build. Use a new scratch store or a verified backup before trying the following configuration:
+
+```toml
+[embeddings]
+enabled = true
+model = "hindsight-ai/hs-embed-1"
+dim = 384
+```
+
+The 384-dimensional E5 schema can be reused, but vectors from different models must never be searched together. Pause sync and vector readers before a model change, validate the new backend, and use `pond optimize --force-embed` with a complete index rebuild before resuming. This experiment is not validated on real model weights or hardware yet.
+
 ## Install
 
 Linux, macOS, and Windows are supported.

@@ -247,6 +247,7 @@ pub const DEFAULT_CONFIG_TOML: &str = "\
 #   model = \"intfloat/multilingual-e5-small\"   dim = 384   (default)
 #   model = \"intfloat/multilingual-e5-base\"    dim = 768
 #   model = \"intfloat/multilingual-e5-large\"   dim = 1024
+#   model = \"hindsight-ai/hs-embed-1\"          dim = 384 (experimental; candding-hindsight build)
 #
 # A different-dim model needs a fresh data dir; pond enforces this at the
 # schema boundary.
@@ -468,10 +469,10 @@ pub struct EmbeddingsConfig {
     /// Semantic (vector) search opt-in. Off by default: no model download, no
     /// model load, no vectors written, and a `vector` request is refused.
     pub enabled: bool,
-    /// The embedding model id (spec.md#search): any XLM-RoBERTa model loadable
-    /// by `candle-transformers`. Defaults to `intfloat/multilingual-e5-small`.
+    /// Hugging Face model id: E5 via Candle, or Hindsight via the experimental
+    /// `candding-hindsight` feature. Defaults to `intfloat/multilingual-e5-small`.
     pub model: String,
-    /// Output dimension of `model`. Must equal the model's `hidden_size`.
+    /// Output dimension of `model`. Must equal the configured model's vector width.
     /// Defaults to 384 (e5-small). Set to 768 for e5-base, 1024 for e5-large.
     pub dim: usize,
 }

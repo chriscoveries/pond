@@ -764,7 +764,7 @@ A search hit carries enough of the matched message to judge relevance without a 
 
 ### 8.5 The embedding seam
 
-Turning text into vectors is a generic capability, not a session concept. It sits behind one seam - a backend interface that takes text and returns vectors - so a local model today and a remote provider later are the same shape to everything above. The engine ships a fixed set of models it has loaders for; configuration selects one and supplies its vector parameters. No model is mandatory and none is named in this document - the choice and its default are configuration.
+Turning text into vectors is a generic capability, not a session concept. It sits behind one seam - a backend interface that takes text and returns vectors - so a local model today and a remote provider later are the same shape to everything above. The engine ships a fixed set of models it has loaders for; configuration selects one and supplies its vector parameters. Query and passage formatting belongs to the selected backend. No model is mandatory and none is named in this document - the choice and its default are configuration.
 
 ### 8.6 Producing embeddings
 
