@@ -36,7 +36,7 @@ jobs:
           assert values
           raw = "\n".join(values).encode()
           print(f"INPUT files={len(files)} records={len(values)} skipped={skipped} json_bytes={len(raw)} lance={lance.__version__}")
-          print(f"FULL_WINDOW_ZSTD bytes={len(pa.compress(raw, codec='zstd', compression_level=3))} (JSON text; not a Lance dataset)")
+          print(f"FULL_WINDOW_ZSTD bytes={len(pa.Codec('zstd', compression_level=3).compress(raw))} (JSON text; not a Lance dataset)")
           arr = pa.array(values, type=pa.json_())
           modes = [
               ("2.1","default",None,None,None),
@@ -50,6 +50,9 @@ jobs:
               ("2.2","zstd128k","zstd",3,131072),
               ("2.2","zstd256k","zstd",3,262144),
               ("2.2","fsst128k","fsst",None,131072),
+              ("2.2","miniblock_zstd64k","zstd",3,65536),
+              ("2.2","miniblock_zstd128k","zstd",3,131072),
+              ("2.2","miniblock_zstd256k","zstd",3,262144),
           ]
           expected = [json.loads(v) for v in values]
           baselines = {}
@@ -58,6 +61,8 @@ jobs:
               for version, name, codec, level, chunk in modes:
                   label = version + "-" + name
                   md = {}
+                  if name.startswith("miniblock_"):
+                      md["lance-encoding:structural-encoding"] = "miniblock"
                   if codec:
                       md["lance-encoding:compression"] = codec
                   if level is not None:
