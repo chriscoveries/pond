@@ -92,6 +92,10 @@ Pond is the storage and retrieval layer that sits underneath. Every adapter is a
 
 The v1 surface includes: full CLI, HTTP+JSON and MCP transports, search over three Lance datasets, opt-in `intfloat/multilingual-e5-small` embeddings at FP16 weights (Metal on macOS, CUDA opt-in, CPU fallback), and local-FS / S3 / GCS / Azure backends through Lance's `object_store` integration.
 
+### Experimental Candding / Hindsight (fork)
+
+See the [native backend trial and review gates](docs/researches/candding-hindsight-trial.md) for building the optional feature, running CPU/Metal/CUDA smoke tests, and comparing the existing E5 and Hindsight models. The E5 default remains unchanged.
+
 ## Install
 
 Linux, macOS, and Windows are supported.
