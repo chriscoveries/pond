@@ -5651,6 +5651,31 @@ async fn ensure_current_schema(
     open_mode: OpenMode,
 ) -> Result<()> {
     use lance::deps::arrow_schema::DataType;
+    if cfg!(feature = "json-zstd-wide") && open_mode == OpenMode::ReadWrite {
+        anyhow::ensure!(
+            dataset.manifest().data_storage_format.lance_file_format()
+                == lance_file::version::ConcreteFileVersion::V2_2,
+            "wide JSON compression requires a fresh 2.2 scratch store; refusing writable open of {table_name}"
+        );
+        let actual = lance::deps::arrow_schema::Schema::from(dataset.schema());
+        for field in expected.fields().iter().filter(|field| {
+            field.metadata().get("lance-encoding:structural-encoding").is_some_and(|value| value == "miniblock")
+        }) {
+            let stored = actual.field_with_name(field.name())?;
+            for key in [
+                "lance-encoding:compression",
+                "lance-encoding:compression-level",
+                "lance-encoding:minichunk-size",
+                "lance-encoding:structural-encoding",
+            ] {
+                anyhow::ensure!(
+                    stored.metadata().get(key) == field.metadata().get(key),
+                    "wide JSON compression requires a fresh scratch schema; {table_name}.{} differs at {key}",
+                    field.name()
+                );
+            }
+        }
+    }
     const MAX_MIGRATION_ATTEMPTS: usize = 3;
     for _ in 0..MAX_MIGRATION_ATTEMPTS {
         let actual = lance::deps::arrow_schema::Schema::from(dataset.schema());
