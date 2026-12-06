@@ -53,7 +53,7 @@ model = "hindsight-ai/hs-embed-1"
 dim = 384
 ```
 
-Run `pond sync`, `pond optimize`, `pond status`, then `pond search --mode vector "how was the compiler configured"`. Repeat with BGE and the baseline E5 in separate stores. All have 384-dimensional vectors, but their distance spaces differ. For a future in-place production switch, first pause writers and vector readers, verify a restorable backup, then complete `pond optimize --force-embed` including index rebuild. Verify no stale-model rows before resuming. A failed or interrupted migration is not safe for vector queries.
+Run `pond sync`, `pond optimize`, `pond status`, then `pond search --mode vector "how was the compiler configured"`. Repeat with BGE and the baseline E5 in separate stores. All have 384-dimensional vectors, but their distance spaces differ. For a future in-place production switch, first pause writers and vector readers, verify a restorable backup, then complete `pond optimize --force-embed` including index rebuild. Verify no stale-model rows before resuming. A failed or interrupted migration is not safe for vector queries. The forced maintenance path now counts stale rows exactly (including mixed-model retries), probes both query and document embeddings before dropping the old index, and refuses to continue to the index stage if stale rows remain. This does not replace pausing readers/writers; other paths still assume a single active model.
 
 ## Upstream review gates
 

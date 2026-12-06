@@ -912,6 +912,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn role_dispatch_survives_shared_backend_and_batch_sorting() {
+        struct RoleProbe;
+
+        impl Embedder for RoleProbe {
+            fn device(&self) -> &str {
+                "test"
+            }
+
+            fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                Ok(texts.iter().map(|text| vec![text.len() as f32]).collect())
+            }
+
+            fn embed_queries(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                self.embed(texts)
+            }
+
+            fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                self.embed(texts)
+            }
+        }
+
+        let backend: Arc<dyn Embedder> = Arc::new(RoleProbe);
+        assert_eq!(
+            backend.embed_queries(&["query".to_owned()]).unwrap(),
+            vec![vec![5.0]]
+        );
+        let texts = ["longer message", "x", "short"];
+        let vectors = embed_passages(&backend, &texts, 2, |_| {}).unwrap();
+        assert_eq!(vectors, vec![vec![14.0], vec![1.0], vec![5.0]]);
+    }
+
     /// Counts how many times `LazyEmbedder` invokes its loader. Lets the
     /// idle-eviction test detect reloads without spinning up a real model.
     struct CountingEmbedder;
