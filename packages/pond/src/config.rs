@@ -248,6 +248,7 @@ pub const DEFAULT_CONFIG_TOML: &str = "\
 #   model = \"intfloat/multilingual-e5-base\"    dim = 768
 #   model = \"intfloat/multilingual-e5-large\"   dim = 1024
 #   model = \"BAAI/bge-small-en-v1.5\"          dim = 384 (candding-backend build)
+#   model = \"hindsight-ai/hs-embed-1\"          dim = 384 (candding-backend build)
 #
 # A different-dim model needs a fresh data dir; pond enforces this at the
 # schema boundary.
@@ -469,7 +470,7 @@ pub struct EmbeddingsConfig {
     /// Semantic (vector) search opt-in. Off by default: no model download, no
     /// model load, no vectors written, and a `vector` request is refused.
     pub enabled: bool,
-    /// Embedding model id: legacy XLM-RoBERTa or BGE via the optional
+    /// Embedding model id: legacy XLM-RoBERTa or BGE/Hindsight via the optional
     /// `candding-backend` feature. Defaults to `intfloat/multilingual-e5-small`.
     pub model: String,
     /// Output dimension of `model`. Must equal the model output width.

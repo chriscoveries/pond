@@ -342,6 +342,7 @@ impl LazyEmbedder {
 /// storage and ~halving model RSS.
 pub const DEFAULT_MODEL_ID: &str = "intfloat/multilingual-e5-small";
 const BGE_MODEL_ID: &str = "BAAI/bge-small-en-v1.5";
+pub const HINDSIGHT_MODEL_ID: &str = "hindsight-ai/hs-embed-1";
 
 /// Process-wide model id, seeded once at startup from `[embeddings].model` via
 /// [`init_model_id`]. `OnceLock` (not `const`) so a temporary config file can
@@ -503,7 +504,32 @@ pub fn load_configured() -> Result<Arc<dyn Embedder>> {
             return Err(anyhow!("BGE requires a build with --features candding-backend"));
         }
     }
+    if model_id() == HINDSIGHT_MODEL_ID {
+        #[cfg(feature = "candding-backend")]
+        {
+            return Ok(Arc::new(load_hindsight()?));
+        }
+        #[cfg(not(feature = "candding-backend"))]
+        {
+            return Err(anyhow!(
+                "Hindsight requires a build with --features candding-backend"
+            ));
+        }
+    }
     Ok(Arc::new(CandleEmbedder::load()?))
+}
+
+#[cfg(feature = "candding-backend")]
+fn load_hindsight() -> Result<CanddingEmbedder> {
+    use candding::{Family, ModelDescriptor, Pooling};
+
+    if embedding_dim() != 384 {
+        return Err(anyhow!("Hindsight requires [embeddings].dim = 384"));
+    }
+    let descriptor = ModelDescriptor::new(
+        HINDSIGHT_MODEL_ID, Family::ModernBert, 384, Pooling::Mean,
+    );
+    CanddingEmbedder::load(HINDSIGHT_MODEL_ID, Some(descriptor))
 }
 
 #[cfg(feature = "candding-backend")]
@@ -526,7 +552,12 @@ impl CanddingEmbedder {
             .max_length(MAX_TOKENS)
             .batch_size(DEFAULT_BATCH_SIZE);
         if let Some(descriptor) = descriptor {
-            builder = builder.descriptor(descriptor);
+            let dtype = if label == "cpu" {
+                candding::DType::F32
+            } else {
+                candding::DType::F16
+            };
+            builder = builder.dtype(dtype).descriptor(descriptor);
         }
         let model = builder
             .build()
@@ -797,6 +828,33 @@ mod tests {
         assert_eq!(q.len(), 1);
         assert_eq!(vectors.len(), 2);
         for v in vectors.iter().chain(q.iter()) {
+            assert_eq!(v.len(), 384);
+            assert!(v.iter().all(|x| x.is_finite()));
+            let norm = v.iter().map(|x| x * x).sum::<f32>();
+            assert!((norm - 1.0).abs() < 0.01);
+        }
+        let cosine = |v: &[f32]| q[0].iter().zip(v).map(|(a, b)| a * b).sum::<f32>();
+        assert!(cosine(&vectors[0]) > cosine(&vectors[1]));
+    }
+
+    #[cfg(feature = "candding-backend")]
+    #[test]
+    #[ignore = "downloads model weights"]
+    fn hindsight_native_smoke() {
+        let backend = load_hindsight().expect("load Hindsight");
+        if let Ok(expected) = std::env::var("POND_EXPECT_DEVICE") {
+            assert_eq!(backend.device(), expected);
+        }
+        let text = "How do I configure a Rust compiler?".to_owned();
+        let q = backend.embed_queries(std::slice::from_ref(&text)).unwrap();
+        let same = backend.embed_documents(std::slice::from_ref(&text)).unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(same.len(), 1);
+        assert!(q[0].iter().zip(&same[0]).all(|(a, b)| (a - b).abs() < 1e-4));
+        let docs = ["Install Rust with rustup and configure its toolchain.", "A mango is a fruit."];
+        let vectors = embed_passages(&backend, &docs, 32, |_| {}).unwrap();
+        assert_eq!(vectors.len(), 2);
+        for v in vectors.iter().chain(q.iter()).chain(same.iter()) {
             assert_eq!(v.len(), 384);
             assert!(v.iter().all(|x| x.is_finite()));
             let norm = v.iter().map(|x| x * x).sum::<f32>();
