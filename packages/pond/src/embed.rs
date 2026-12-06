@@ -230,6 +230,11 @@ impl LazyEmbedder {
         }))
     }
 
+    /// Construct the configured backend lazily.
+    pub fn configured() -> Self {
+        Self::with_loader(Arc::new(load_configured))
+    }
+
     /// Build a `LazyEmbedder` from an explicit loader. Used by the bench
     /// harness to override the idle threshold; production callers use
     /// [`Self::candle`].
@@ -336,6 +341,7 @@ impl LazyEmbedder {
 /// statistically-significant quality loss vs e5-base while halving vector
 /// storage and ~halving model RSS.
 pub const DEFAULT_MODEL_ID: &str = "intfloat/multilingual-e5-small";
+const BGE_MODEL_ID: &str = "BAAI/bge-small-en-v1.5";
 
 /// Process-wide model id, seeded once at startup from `[embeddings].model` via
 /// [`init_model_id`]. `OnceLock` (not `const`) so a temporary config file can
@@ -426,9 +432,9 @@ pub(crate) fn embed_passages(
     for chunk in order.chunks(batch_size.max(1)) {
         let batch = chunk
             .iter()
-            .map(|&index| format_passage(texts[index]))
+            .map(|&index| texts[index].to_owned())
             .collect::<Vec<_>>();
-        let vectors = backend.embed(&batch)?;
+        let vectors = backend.embed_documents(&batch)?;
         if vectors.len() != chunk.len() {
             return Err(anyhow!(
                 "backend returned {} vectors for {} messages",
@@ -458,6 +464,102 @@ pub trait Embedder: Send + Sync {
     /// Embed a batch of texts. The returned vectors are L2-normalized and
     /// [`embedding_dim`] long, one per input.
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
+
+    fn embed_queries(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.embed(&texts.iter().map(|text| format_query(text)).collect::<Vec<_>>())
+    }
+
+    fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.embed(&texts.iter().map(|text| format_passage(text)).collect::<Vec<_>>())
+    }
+}
+
+impl Embedder for Arc<dyn Embedder> {
+    fn device(&self) -> &str {
+        self.as_ref().device()
+    }
+
+    fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.as_ref().embed(texts)
+    }
+
+    fn embed_queries(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.as_ref().embed_queries(texts)
+    }
+
+    fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.as_ref().embed_documents(texts)
+    }
+}
+
+pub fn load_configured() -> Result<Arc<dyn Embedder>> {
+    if model_id() == BGE_MODEL_ID {
+        #[cfg(feature = "candding-backend")]
+        {
+            return Ok(Arc::new(CanddingEmbedder::load(BGE_MODEL_ID, None)?));
+        }
+        #[cfg(not(feature = "candding-backend"))]
+        {
+            return Err(anyhow!("BGE requires a build with --features candding-backend"));
+        }
+    }
+    Ok(Arc::new(CandleEmbedder::load()?))
+}
+
+#[cfg(feature = "candding-backend")]
+struct CanddingEmbedder {
+    model: candding::TextEmbedding,
+    device: &'static str,
+}
+
+#[cfg(feature = "candding-backend")]
+impl CanddingEmbedder {
+    fn load(id: &str, descriptor: Option<candding::ModelDescriptor>) -> Result<Self> {
+        let device = candding::device::auto().unwrap_or_else(|error| {
+            tracing::warn!(%error, "GPU device unavailable, falling back to CPU");
+            candding::Device::Cpu
+        });
+        let label = candding::device::describe(&device);
+        let mut builder = candding::TextEmbedding::builder(id)
+            .device(device)
+            .normalize(true)
+            .max_length(MAX_TOKENS)
+            .batch_size(DEFAULT_BATCH_SIZE);
+        if let Some(descriptor) = descriptor {
+            builder = builder.descriptor(descriptor);
+        }
+        let model = builder
+            .build()
+            .map_err(|error| anyhow!("load {id} through Candding: {error}"))?;
+        if model.dim() != embedding_dim() {
+            return Err(anyhow!(
+                "[embeddings].dim = {} but {id} reports {}",
+                embedding_dim(),
+                model.dim()
+            ));
+        }
+        tracing::info!(model = id, device = label, "loaded embedding model");
+        Ok(Self { model, device: label })
+    }
+}
+
+#[cfg(feature = "candding-backend")]
+impl Embedder for CanddingEmbedder {
+    fn device(&self) -> &str {
+        self.device
+    }
+
+    fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.model.embed(texts, None).map_err(|error| anyhow!("{error}"))
+    }
+
+    fn embed_queries(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.model.query_embed(texts, None).map_err(|error| anyhow!("{error}"))
+    }
+
+    fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.model.passage_embed(texts, None).map_err(|error| anyhow!("{error}"))
+    }
 }
 
 /// Outcome of an [`EmbedWorker::run`] pass.
@@ -680,6 +782,29 @@ impl<'a, B: Embedder> EmbedWorker<'a, B> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    #[cfg(feature = "candding-backend")]
+    #[test]
+    #[ignore = "downloads model weights"]
+    fn candding_bge_smoke() {
+        let backend = CanddingEmbedder::load(BGE_MODEL_ID, None).expect("load BGE");
+        if let Ok(expected) = std::env::var("POND_EXPECT_DEVICE") {
+            assert_eq!(backend.device(), expected);
+        }
+        let q = backend.embed_queries(&["How do I compile Rust?".to_owned()]).unwrap();
+        let docs = ["Install Rust using rustup.", "A mango is a fruit."];
+        let vectors = embed_passages(&backend, &docs, 32, |_| {}).unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(vectors.len(), 2);
+        for v in vectors.iter().chain(q.iter()) {
+            assert_eq!(v.len(), 384);
+            assert!(v.iter().all(|x| x.is_finite()));
+            let norm = v.iter().map(|x| x * x).sum::<f32>();
+            assert!((norm - 1.0).abs() < 0.01);
+        }
+        let cosine = |v: &[f32]| q[0].iter().zip(v).map(|(a, b)| a * b).sum::<f32>();
+        assert!(cosine(&vectors[0]) > cosine(&vectors[1]));
+    }
 
     #[test]
     fn e5_prefixes_apply_the_asymmetric_retrieval_pair() {

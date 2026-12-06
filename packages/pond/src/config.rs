@@ -241,12 +241,13 @@ pub const DEFAULT_CONFIG_TOML: &str = "\
 # once any vector work ran, a 466 MiB one-time download, and CPU-bound first
 # syncs on hosts without Metal/CUDA.
 #
-# `model` selects the HuggingFace XLM-RoBERTa model; `dim` declares its output
+# `model` selects a supported Hugging Face model; `dim` declares its output
 # width and is baked into the messages.vector schema on table creation - it must
-# equal the model's hidden_size. Common pairings:
+# equal the model output width. Common pairings:
 #   model = \"intfloat/multilingual-e5-small\"   dim = 384   (default)
 #   model = \"intfloat/multilingual-e5-base\"    dim = 768
 #   model = \"intfloat/multilingual-e5-large\"   dim = 1024
+#   model = \"BAAI/bge-small-en-v1.5\"          dim = 384 (candding-backend build)
 #
 # A different-dim model needs a fresh data dir; pond enforces this at the
 # schema boundary.
@@ -468,10 +469,10 @@ pub struct EmbeddingsConfig {
     /// Semantic (vector) search opt-in. Off by default: no model download, no
     /// model load, no vectors written, and a `vector` request is refused.
     pub enabled: bool,
-    /// The embedding model id (spec.md#search): any XLM-RoBERTa model loadable
-    /// by `candle-transformers`. Defaults to `intfloat/multilingual-e5-small`.
+    /// Embedding model id: legacy XLM-RoBERTa or BGE via the optional
+    /// `candding-backend` feature. Defaults to `intfloat/multilingual-e5-small`.
     pub model: String,
-    /// Output dimension of `model`. Must equal the model's `hidden_size`.
+    /// Output dimension of `model`. Must equal the model output width.
     /// Defaults to 384 (e5-small). Set to 768 for e5-base, 1024 for e5-large.
     pub dim: usize,
 }
