@@ -28,7 +28,7 @@ jobs:
           - os: macos-15
             device: metal
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 90
     env:
       POND_EXPECT_DEVICE: ${{ matrix.device }}
     steps:
@@ -64,16 +64,6 @@ jobs:
             /tmp/pond-dependency-duplicates.txt
             /tmp/pond-format.patch
           retention-days: 7
-      - name: Check default backend and optional Candding backend
-        run: |
-          cargo check --locked -p pond-db
-          cargo check --locked -p pond-db --features candding-backend
-      - name: Verify E5 role formatting
-        run: cargo test --locked -p pond-db --lib e5_prefixes_apply_the_asymmetric_retrieval_pair
-      - name: Known catalog model
-        run: cargo test --locked -p pond-db --lib --features candding-backend candding_bge_smoke -- --ignored --nocapture
-      - name: Hindsight native smoke
-        run: cargo test --locked -p pond-db --lib --features candding-backend hindsight_native_smoke -- --ignored --nocapture
       - name: Build release benchmark binaries
         run: |
           cargo build --release --locked -p pond-db --features candding-backend --bin pond
@@ -89,3 +79,13 @@ jobs:
           name: pond-bench-${{ matrix.os }}-${{ matrix.device }}
           path: dist/
           retention-days: 14
+      - name: Check default backend and optional Candding backend
+        run: |
+          cargo check --release --locked -p pond-db
+          cargo check --release --locked -p pond-db --features candding-backend
+      - name: Verify E5 role formatting
+        run: cargo test --release --locked -p pond-db --lib e5_prefixes_apply_the_asymmetric_retrieval_pair
+      - name: Known catalog model
+        run: cargo test --release --locked -p pond-db --lib --features candding-backend candding_bge_smoke -- --ignored --nocapture
+      - name: Hindsight native smoke
+        run: cargo test --release --locked -p pond-db --lib --features candding-backend hindsight_native_smoke -- --ignored --nocapture
