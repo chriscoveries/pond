@@ -1,5 +1,6 @@
-//! The embedding stage: candle XLM-RoBERTa FP16 ([`CandleEmbedder`]) plus
-//! the batch-oriented [`EmbedWorker`] that fills `messages.vector` /
+//! The embedding stage: candle XLM-RoBERTa ([`CandleEmbedder`], FP16 on
+//! Metal/CUDA and FP32 on CPU) plus the batch-oriented [`EmbedWorker`] that
+//! fills `messages.vector` /
 //! `messages.embedding_model` (spec.md#search). One message produces one
 //! vector - there is no chunking.
 //!
@@ -38,8 +39,8 @@ use crate::sessions::{EmbeddedMessage, PendingMessage, Store, embedding_dim};
 /// inference - one message, one vector, bounded embed cost.
 pub(crate) const MAX_TOKENS: usize = 512;
 
-/// The candle e5 backend: XLM-RoBERTa FP16 weights on the GPU (Metal on
-/// macOS, CUDA on a `cuda`-feature non-macOS build, CPU otherwise).
+/// The candle e5 backend: XLM-RoBERTa weights in FP16 on the GPU (Metal on
+/// macOS, CUDA on a `cuda`-feature non-macOS build) and FP32 on CPU.
 /// `forward` is `&self`, so no interior mutability is needed.
 pub struct CandleEmbedder {
     model: XLMRobertaModel,
@@ -89,9 +90,11 @@ impl CandleEmbedder {
         // cast transients regardless (iokit_mapped contribution to
         // phys_footprint, candle-core/src/metal_backend/device.rs:44-57).
         let model_path = fetch("model.safetensors")?;
+        // FP16 is the fast path on Metal/CUDA; CPU has no useful FP16 kernels,
+        // so load the weights at full precision there.
+        let dtype = weight_dtype(device.is_cpu());
         #[expect(unsafe_code, reason = "candle's mmap safetensors loader is unsafe")]
-        let vb =
-            unsafe { VarBuilder::from_mmaped_safetensors(&[model_path], DType::F16, &device)? };
+        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[model_path], dtype, &device)? };
         let model = XLMRobertaModel::new(&config, vb)
             .map_err(|error| anyhow!("load {id} weights: {error}"))?;
 
@@ -160,6 +163,12 @@ impl Embedder for CandleEmbedder {
             .to_vec2::<f32>()
             .map_err(|error| anyhow!("read embedding vectors: {error}"))
     }
+}
+
+/// FP16 on the GPU, where it is both the fast path and the memory win; FP32
+/// on CPU, whose FP16 kernels are not usefully implemented.
+fn weight_dtype(is_cpu: bool) -> DType {
+    if is_cpu { DType::F32 } else { DType::F16 }
 }
 
 fn select_device() -> Device {
@@ -680,6 +689,12 @@ impl<'a, B: Embedder> EmbedWorker<'a, B> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    #[test]
+    fn cpu_weights_are_f32_and_gpu_weights_stay_f16() {
+        assert_eq!(weight_dtype(true), DType::F32);
+        assert_eq!(weight_dtype(false), DType::F16);
+    }
 
     #[test]
     fn e5_prefixes_apply_the_asymmetric_retrieval_pair() {

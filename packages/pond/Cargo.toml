@@ -103,7 +103,7 @@ ctrlc = "3"
 dhat = { version = "0.3.3", optional = true }
 human-panic = { version = "2", default-features = false }
 # Embedding stack for `intfloat/multilingual-e5-small`: candle XLM-RoBERTa
-# FP16 on Metal (macOS) / CUDA (`--features cuda`) / CPU. `LazyEmbedder`
+# FP16 on Metal (macOS) / CUDA (`--features cuda`), FP32 on CPU. `LazyEmbedder`
 # (`src/embed.rs`) idle-evicts the loaded backend after
 # `embed::DEFAULT_IDLE_EVICTION` (5 min) of no use - the macOS Metal-buffer-pool
 # retention costs phys_footprint only during the brief active query burst
