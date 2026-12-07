@@ -864,6 +864,42 @@ mod tests {
         assert!(cosine(&vectors[0]) > cosine(&vectors[1]));
     }
 
+    #[cfg(feature = "candding-backend")]
+    #[test]
+    #[ignore = "downloads models and measures local inference"]
+    fn compare_e5_hindsight_inference() {
+        let input = std::env::var("POND_EMBED_BENCH_INPUT")
+            .expect("set POND_EMBED_BENCH_INPUT to a UTF-8 text file (one message per line)");
+        let data = std::fs::read_to_string(input).unwrap();
+        let texts = data.lines().filter(|line| !line.trim().is_empty()).collect::<Vec<_>>();
+        assert!(!texts.is_empty());
+        let measure = |name: &str, backend: &dyn Embedder| {
+            if let Ok(expected) = std::env::var("POND_EXPECT_DEVICE") {
+                assert_eq!(backend.device(), expected);
+            }
+            let warmup = texts.len().min(DEFAULT_BATCH_SIZE);
+            embed_passages(backend, &texts[..warmup], DEFAULT_BATCH_SIZE, |_| {}).unwrap();
+            let started = std::time::Instant::now();
+            let mut count = 0;
+            for window in texts.chunks(DEFAULT_SORT_WINDOW) {
+                let vectors = embed_passages(backend, window, DEFAULT_BATCH_SIZE, |_| {}).unwrap();
+                assert_eq!(vectors.len(), window.len());
+                assert!(vectors.iter().all(|v| v.len() == 384 && v.iter().all(|x| x.is_finite())));
+                count += vectors.len();
+            }
+            let elapsed = started.elapsed().as_secs_f64();
+            eprintln!("{name}: {} {count} messages in {elapsed:.3}s ({:.2} messages/s)", backend.device(), count as f64 / elapsed);
+        };
+        {
+            let backend = CandleEmbedder::load().expect("load baseline E5");
+            measure("E5", &backend);
+        }
+        {
+            let backend = load_hindsight().expect("load Hindsight");
+            measure("Hindsight", &backend);
+        }
+    }
+
     #[test]
     fn e5_prefixes_apply_the_asymmetric_retrieval_pair() {
         assert_eq!(
@@ -874,6 +910,38 @@ mod tests {
             format_passage("retry uses exponential backoff"),
             "passage: retry uses exponential backoff",
         );
+    }
+
+    #[test]
+    fn role_dispatch_survives_shared_backend_and_batch_sorting() {
+        struct RoleProbe;
+
+        impl Embedder for RoleProbe {
+            fn device(&self) -> &str {
+                "test"
+            }
+
+            fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                Ok(texts.iter().map(|text| vec![text.len() as f32]).collect())
+            }
+
+            fn embed_queries(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                self.embed(texts)
+            }
+
+            fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                self.embed(texts)
+            }
+        }
+
+        let backend: Arc<dyn Embedder> = Arc::new(RoleProbe);
+        assert_eq!(
+            backend.embed_queries(&["query".to_owned()]).unwrap(),
+            vec![vec![5.0]]
+        );
+        let texts = ["longer message", "x", "short"];
+        let vectors = embed_passages(&backend, &texts, 2, |_| {}).unwrap();
+        assert_eq!(vectors, vec![vec![14.0], vec![1.0], vec![5.0]]);
     }
 
     /// Counts how many times `LazyEmbedder` invokes its loader. Lets the

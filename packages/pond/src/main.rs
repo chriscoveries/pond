@@ -5842,12 +5842,12 @@ async fn run_embed_stage_with_limit(
         return Ok(EmbedSummary::default());
     }
 
-    // Model-swap detection via a LIMIT-1 read of any embedded row's model id,
-    // not the full-column `stale_embedding_count` scan that ran every sync (the
-    // single-active-model invariant makes one row representative).
-    let swapped = store.embedding_model_swapped().await?;
-    if swapped {
-        if !force {
+    // A forced retry can start with mixed model ids after an interrupted migration.
+    // Pay for the exact scan only on this explicit maintenance path.
+    let stale = if force {
+        store.stale_embedding_count().await?
+    } else {
+        if store.embedding_model_swapped().await? {
             bail!(
                 "messages embedded under a different model id; pass `{force_hint}` \
                  to re-embed (the vector index will be rebuilt under the configured \
@@ -5855,19 +5855,16 @@ async fn run_embed_stage_with_limit(
                 pond::embed::model_id(),
             );
         }
-        output(&pond::output::paint(
-            "embed: --force-embed: re-embedding stale-model rows after dropping IVF_SQ",
-            pond::output::yellow(),
-        ))?;
-        store.drop_vector_index().await?;
-    }
+        0
+    };
+    let swapped = stale > 0;
 
     // The manifest-only `unindexed_vector_backlog` cannot be trusted as a zero
     // proof any more: an enabled peer folds a disabled peer's all-null fragments
     // into IVF, which marks them indexed while every row is still unembedded.
     // `embed_backlog_count` is the narrow co-set count (embedding_model IS NULL
     // AND search_text IS NOT NULL) - ~7 s on S3, paid only here, never in sync.
-    let backlog = store.embed_backlog_count().await?;
+    let backlog = store.embed_backlog_count().await?.saturating_add(stale);
     let bar_total = match limit {
         Some(cap) => backlog.min(cap),
         None => backlog,
@@ -5879,6 +5876,27 @@ async fn run_embed_stage_with_limit(
     }
 
     let embedder = load_configured()?;
+    if swapped {
+        let probe = ["Pond embedding model preflight".to_owned()];
+        for vectors in [
+            embedder.embed_documents(&probe)?,
+            embedder.embed_queries(&probe)?,
+        ] {
+            if vectors.len() != 1
+                || vectors[0].len() != pond::sessions::embedding_dim()
+                || !vectors[0].iter().all(|value| value.is_finite())
+                || (vectors[0].iter().map(|value| value * value).sum::<f32>() - 1.0).abs()
+                    > 0.01
+            {
+                bail!("configured model returned an invalid preflight embedding");
+            }
+        }
+        output(&pond::output::paint(
+            "embed: --force-embed: re-embedding stale-model rows after dropping IVF_SQ",
+            pond::output::yellow(),
+        ))?;
+        store.drop_vector_index().await?;
+    }
     let device = embedder.device().to_owned();
     let bar = ProgressBar::with_draw_target(
         Some(bar_total as u64),
@@ -5937,6 +5955,14 @@ async fn run_embed_stage_with_limit(
             format_thousands(summary.messages as u64),
             device,
         ))?;
+    }
+    if force {
+        let remaining = store.stale_embedding_count().await?;
+        if remaining > 0 {
+            bail!(
+                "{remaining} stale embeddings remain; keep vector readers paused and retry `{force_hint}` before rebuilding the vector index"
+            );
+        }
     }
     Ok(summary)
 }

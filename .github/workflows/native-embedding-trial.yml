@@ -1,0 +1,91 @@
+name: Pond native embedding trial
+
+on:
+  push:
+    branches: [experiment/pond-03-trial]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pond-embedding-trial-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            device: cpu
+          - os: macos-15
+            device: metal
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      POND_EXPECT_DEVICE: ${{ matrix.device }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          rustc --version
+          cargo --version
+      - name: Install protoc
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler
+          else
+            brew install protobuf
+          fi
+          protoc --version
+      - name: Resolve trial dependency graph
+        run: |
+          cargo metadata --format-version 1 --features pond-db/candding-backend > /tmp/pond-metadata.json
+          cargo tree -p pond-db --features candding-backend -d > /tmp/pond-dependency-duplicates.txt
+      - name: Format candidate
+        run: |
+          cargo fmt --all
+          git diff --binary -- . ':!Cargo.lock' > /tmp/pond-format.patch
+      - name: Save generated lockfile and review artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pond-dependency-review-${{ matrix.device }}
+          path: |
+            Cargo.lock
+            /tmp/pond-dependency-duplicates.txt
+            /tmp/pond-format.patch
+          retention-days: 7
+      - name: Build release benchmark binaries
+        run: |
+          cargo build --release --locked -p pond-db --features candding-backend --bin pond
+          mkdir -p dist
+          cp target/release/pond dist/pond
+          cargo bench --locked -p pond-db --features candding-backend --bench embed_bench --no-run --message-format=json \
+            | jq -r 'select(.executable != null) | .executable' > /tmp/bench-executables.txt
+          while read -r exe; do cp "$exe" "dist/$(basename "$exe" | sed 's/-[0-9a-f]\{16\}$//')"; done < /tmp/bench-executables.txt
+          ls -l dist
+      - name: Save benchmark binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: pond-bench-${{ matrix.os }}-${{ matrix.device }}
+          path: dist/
+          retention-days: 14
+      - name: Check default backend and optional Candding backend
+        run: |
+          cargo check --release --locked -p pond-db
+          cargo check --release --locked -p pond-db --features candding-backend
+      - name: Verify E5 role formatting
+        run: cargo test --release --locked -p pond-db --lib e5_prefixes_apply_the_asymmetric_retrieval_pair
+      - name: Known catalog model
+        run: cargo test --release --locked -p pond-db --lib --features candding-backend candding_bge_smoke -- --ignored --nocapture
+      - name: Hindsight native smoke
+        run: cargo test --release --locked -p pond-db --lib --features candding-backend hindsight_native_smoke -- --ignored --nocapture
