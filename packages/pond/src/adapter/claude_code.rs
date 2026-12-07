@@ -62,6 +62,96 @@ use super::{
 pub(crate) struct FileState {
     seen_records: HashSet<(String, u64)>,
     tool_call_names: HashMap<String, Extracted<String>>,
+    /// Operator-configured injected-text rules, copied in from the adapter
+    /// before each row. Empty (no rules) unless `[adapters.claude-code]` sets
+    /// them.
+    filter: std::sync::Arc<InjectedFilter>,
+}
+
+/// Operator-configured rules that mark parts of user text as injected
+/// (runtime scaffolding, not conversation). Both lists default to empty, so
+/// behaviour is unchanged unless `[adapters.claude-code]` sets them:
+///
+/// - `injected_message_prefixes`: a user text that starts with one of these
+///   (leading whitespace ignored) is injected as a whole.
+/// - `injected_line_prefixes`: a line that starts with one of these begins an
+///   injected block that runs to the next blank line (or the end of the text).
+///
+/// The parts keep their text, so restore stays lossless; only `search_text`
+/// and the embeddings derived from it change.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct InjectedFilter {
+    message_prefixes: Vec<String>,
+    line_prefixes: Vec<String>,
+}
+
+impl InjectedFilter {
+    fn from_config(config: &Value) -> Result<Self, AdapterError> {
+        let list = |key: &str| -> Result<Vec<String>, AdapterError> {
+            let Some(value) = config.get(key) else {
+                return Ok(Vec::new());
+            };
+            let bad = || {
+                AdapterError::config(
+                    NAME,
+                    format!("`{key}` must be an array of non-empty strings"),
+                )
+            };
+            value
+                .as_array()
+                .ok_or_else(bad)?
+                .iter()
+                .map(|item| match item.as_str() {
+                    Some(text) if !text.is_empty() => Ok(text.to_owned()),
+                    _ => Err(bad()),
+                })
+                .collect()
+        };
+        Ok(Self {
+            message_prefixes: list("injected_message_prefixes")?,
+            line_prefixes: list("injected_line_prefixes")?,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.message_prefixes.is_empty() && self.line_prefixes.is_empty()
+    }
+
+    fn matches_message(&self, text: &str) -> bool {
+        let trimmed = text.trim_start();
+        self.message_prefixes
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix.as_str()))
+    }
+
+    /// Byte ranges of the injected blocks started by a matching line.
+    fn line_blocks(&self, text: &str) -> Vec<std::ops::Range<usize>> {
+        let mut blocks: Vec<std::ops::Range<usize>> = Vec::new();
+        if self.line_prefixes.is_empty() {
+            return blocks;
+        }
+        let mut offset = 0;
+        let mut open_until = 0;
+        for line in text.split_inclusive('\n') {
+            let start = offset;
+            offset += line.len();
+            if start < open_until {
+                continue;
+            }
+            if self
+                .line_prefixes
+                .iter()
+                .any(|prefix| line.starts_with(prefix.as_str()))
+            {
+                let end = text[start..]
+                    .find("\n\n")
+                    .map_or(text.len(), |blank| start + blank);
+                blocks.push(start..end);
+                open_until = end;
+            }
+        }
+        blocks
+    }
 }
 
 /// Stable adapter name. Surfaces as the `[adapters.claude-code]` config key,
@@ -79,7 +169,10 @@ impl AdapterFactory for ClaudeCodeFactory {
     }
 
     fn open(&self, config: Value) -> Result<Box<dyn Adapter>, AdapterError> {
-        Ok(Box::new(ClaudeCodeAdapter::new(config_path(NAME, config)?)))
+        let filter = InjectedFilter::from_config(&config)?;
+        let mut adapter = ClaudeCodeAdapter::new(config_path(NAME, config)?);
+        adapter.filter = std::sync::Arc::new(filter);
+        Ok(Box::new(adapter))
     }
 
     fn probe_default(&self, env: &Env) -> Option<Value> {
@@ -399,11 +492,15 @@ fn file_source(data: &FileData) -> Value {
 #[derive(Debug, Clone)]
 pub struct ClaudeCodeAdapter {
     root: PathBuf,
+    filter: std::sync::Arc<InjectedFilter>,
 }
 
 impl ClaudeCodeAdapter {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            filter: std::sync::Arc::default(),
+        }
     }
 }
 
@@ -461,6 +558,7 @@ impl JsonlTree for ClaudeCodeAdapter {
         row: &BoundedRow,
         state: &mut Self::State,
     ) -> Result<Vec<IngestEvent>, String> {
+        state.filter = std::sync::Arc::clone(&self.filter);
         map_row_events(&session.id, session.created_at, row, state)
     }
 
@@ -911,13 +1009,18 @@ fn message_events(
             // spec.md#model-part-provenance: a user-slot turn is conversation only
             // when it is a genuine human prompt; harness-injected wrappers and
             // `isMeta` rows are scaffolding.
-            let provenance = user_text_provenance(row, text);
+            let provenance = if state.filter.matches_message(text) {
+                Provenance::Injected
+            } else {
+                user_text_provenance(row, text)
+            };
             push_user_text_parts(
                 &mut parts,
                 session_id,
                 uuid,
                 text,
                 provenance,
+                &state.filter,
                 extract_self_str(content),
                 |range| extract_self_str_range(content, range),
             );
@@ -950,7 +1053,16 @@ fn message_events(
         ("user", Value::Array(items)) => {
             // Classify the whole user message once: v1 claude-code never mixes
             // provenance within a single message (spec.md#model-part-provenance).
-            let provenance = user_array_provenance(row, items);
+            let provenance = if !state.filter.is_empty()
+                && items.iter().any(|item| {
+                    item.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| state.filter.matches_message(text))
+                }) {
+                Provenance::Injected
+            } else {
+                user_array_provenance(row, items)
+            };
             for item in items {
                 let text = item
                     .get("text")
@@ -963,6 +1075,7 @@ fn message_events(
                         uuid,
                         text,
                         provenance,
+                        &state.filter,
                         extract_str(item, "text"),
                         |range| extract_str_range(item, "text", range),
                     );
@@ -1033,25 +1146,45 @@ fn message_events(
 const SYSTEM_REMINDER_OPEN: &str = "<system-reminder>";
 const SYSTEM_REMINDER_CLOSE: &str = "</system-reminder>";
 
-/// Splits `text` at `<system-reminder>…</system-reminder>` spans. Returns
+/// Splits `text` at `<system-reminder>…</system-reminder>` spans and at the
+/// blocks the configured line prefixes start. Returns
 /// `(byte range, is_reminder)` segments that cover the whole string in order,
 /// or an empty list when the text carries no complete span. An unclosed open
 /// tag is not a span.
-fn split_system_reminders(text: &str) -> Vec<(std::ops::Range<usize>, bool)> {
-    let mut segments = Vec::new();
-    let mut cursor = 0;
-    while let Some(open) = text[cursor..].find(SYSTEM_REMINDER_OPEN) {
-        let start = cursor + open;
+fn split_injected_spans(
+    text: &str,
+    filter: &InjectedFilter,
+) -> Vec<(std::ops::Range<usize>, bool)> {
+    let mut spans = Vec::new();
+    let mut from = 0;
+    while let Some(open) = text[from..].find(SYSTEM_REMINDER_OPEN) {
+        let start = from + open;
         let body = start + SYSTEM_REMINDER_OPEN.len();
         let Some(close) = text[body..].find(SYSTEM_REMINDER_CLOSE) else {
             break;
         };
         let end = body + close + SYSTEM_REMINDER_CLOSE.len();
-        if start > cursor {
-            segments.push((cursor..start, false));
+        spans.push(start..end);
+        from = end;
+    }
+    spans.extend(filter.line_blocks(text));
+    spans.sort_by_key(|span| span.start);
+    // Overlapping spans merge into one.
+    let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
+    for span in spans {
+        match merged.last_mut() {
+            Some(last) if span.start <= last.end => last.end = last.end.max(span.end),
+            _ => merged.push(span),
         }
-        segments.push((start..end, true));
-        cursor = end;
+    }
+    let mut segments = Vec::new();
+    let mut cursor = 0;
+    for span in merged {
+        if span.start > cursor {
+            segments.push((cursor..span.start, false));
+        }
+        cursor = span.end;
+        segments.push((span, true));
     }
     if segments.is_empty() {
         return segments;
@@ -1072,11 +1205,12 @@ fn push_user_text_parts(
     message_id: &str,
     text: &str,
     provenance: Provenance,
+    filter: &InjectedFilter,
     whole: Option<Extracted<String>>,
     range_of: impl Fn(std::ops::Range<usize>) -> Option<Extracted<String>>,
 ) {
     let segments = if provenance == Provenance::Conversational {
-        split_system_reminders(text)
+        split_injected_spans(text, filter)
     } else {
         Vec::new()
     };
@@ -3261,6 +3395,7 @@ mod tests {
             "m",
             text,
             Provenance::Conversational,
+            &InjectedFilter::default(),
             extract_self_str(&Value::String(text.to_owned())),
             |range| extract_self_str_range(&Value::String(text.to_owned()), range),
         );
@@ -3301,6 +3436,7 @@ mod tests {
                 "m",
                 text,
                 Provenance::Conversational,
+                &InjectedFilter::default(),
                 extract_self_str(&Value::String(text.to_owned())),
                 |range| extract_self_str_range(&Value::String(text.to_owned()), range),
             );
@@ -3320,10 +3456,92 @@ mod tests {
             "m",
             text,
             Provenance::Injected,
+            &InjectedFilter::default(),
             extract_self_str(&Value::String(text.to_owned())),
             |range| extract_self_str_range(&Value::String(text.to_owned()), range),
         );
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].provenance, Provenance::Injected);
+    }
+
+    fn filter(messages: &[&str], lines: &[&str]) -> InjectedFilter {
+        InjectedFilter::from_config(&json!({
+            "path": "/unused",
+            "injected_message_prefixes": messages,
+            "injected_line_prefixes": lines,
+        }))
+        .expect("valid filter config")
+    }
+
+    fn user_parts_with(filter: &InjectedFilter, text: &str) -> Vec<Part> {
+        let source = Value::String(text.to_owned());
+        let mut parts = Vec::new();
+        push_user_text_parts(
+            &mut parts,
+            "s",
+            "m",
+            text,
+            Provenance::Conversational,
+            filter,
+            extract_self_str(&source),
+            |range| extract_self_str_range(&source, range),
+        );
+        parts
+    }
+
+    #[test]
+    fn line_prefix_blocks_are_injected_to_the_end_of_their_paragraph() {
+        let filter = filter(&[], &["[relay] footer"]);
+        let text = "real words\n\n[relay] footer first line\ncontinued line\n\nmore real words\n[relay] footer again";
+        let parts = user_parts_with(&filter, text);
+        assert_eq!(
+            all_text_of(&parts),
+            text,
+            "parts reconcatenate byte-identically"
+        );
+        let searchable = search_text_of(&parts);
+        assert!(searchable.contains("real words"));
+        assert!(searchable.contains("more real words"));
+        assert!(!searchable.contains("footer"));
+        assert!(!searchable.contains("continued line"));
+    }
+
+    #[test]
+    fn message_prefix_marks_the_whole_text_injected() {
+        let filter = filter(&["[relay] notice ("], &[]);
+        assert!(filter.matches_message("  [relay] notice (mail)"));
+        assert!(!filter.matches_message("a [relay] notice ("));
+    }
+
+    #[test]
+    fn empty_filter_changes_nothing() {
+        let filter = InjectedFilter::default();
+        assert!(filter.is_empty());
+        let text = "[relay] footer stays searchable";
+        let parts = user_parts_with(&filter, text);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].provenance, Provenance::Conversational);
+    }
+
+    #[test]
+    fn filter_spans_and_reminder_spans_merge() {
+        let filter = filter(&[], &["[relay] footer"]);
+        let text = "keep\n[relay] footer <system-reminder>x</system-reminder>\n\ntail";
+        let parts = user_parts_with(&filter, text);
+        assert_eq!(all_text_of(&parts), text);
+        let searchable = search_text_of(&parts);
+        assert!(searchable.contains("keep") && searchable.contains("tail"));
+        assert!(!searchable.contains("footer") && !searchable.contains('x'));
+    }
+
+    #[test]
+    fn bad_filter_config_is_rejected() {
+        for config in [
+            json!({"injected_line_prefixes": "not-a-list"}),
+            json!({"injected_message_prefixes": [""]}),
+            json!({"injected_line_prefixes": [3]}),
+        ] {
+            assert!(InjectedFilter::from_config(&config).is_err(), "{config}");
+        }
     }
 }

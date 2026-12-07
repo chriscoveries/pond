@@ -219,6 +219,15 @@ pub const DEFAULT_CONFIG_TOML: &str = "\
 # enabled = true
 # path = [\"~/.claude/projects\", \"~/work-claude/projects\"]
 #
+# claude-code can also mark scaffolding in user text as injected, so it stays
+# out of search and embeddings (the text is still stored and restored). A user
+# text starting with an `injected_message_prefixes` entry is injected whole; a
+# line starting with an `injected_line_prefixes` entry begins an injected block
+# that runs to the next blank line. Both default to empty:
+#
+# injected_message_prefixes = [\"[relay] notice (\"]
+# injected_line_prefixes = [\"[relay] footer\"]
+#
 # The value shape is adapter-owned; most take just `path`. pi-coding-agent also
 # accepts `sqlite_path`, its harness-v2 database backend, read alongside the
 # JSONL sessions dir. It has no auto-discovery because pi's coding agent does
