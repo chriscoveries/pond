@@ -1,7 +1,7 @@
 # Session samples
 
 Curated, anonymized (or, where a real capture is infeasible, fully synthetic)
-session samples from 13 agentic-client platforms. These files
+session samples from 14 agentic-client platforms. These files
 ground pond's canonical-type design (see `docs/spec.md`) and
 serve as the test fixtures for the v1 adapter implementations (see
 `docs/spec.md#adapters`).
@@ -14,7 +14,8 @@ opencode V2 `v2/opencode.db` captured 2026-10-12 from opencode 1.19.0 and
 transcripts captured 2026-08-24 from letta-code 0.30.30; grok-build sessions
 captured 2026-08-24 from grok-build 1.0.5; agy conversations captured
 2026-09-10 from agy 1.2.0 and its ACP server; devin session stores
-captured 2026-09-26, 2026-09-28 and 2026-09-29 from devin 3000.11.3).
+captured 2026-09-26, 2026-09-28 and 2026-09-29 from devin 3000.11.3;
+dsh sessions modeled on the 2026-12-20 reference corpus, format v3).
 
 ## Why
 
@@ -54,6 +55,7 @@ adapter/
   claude_managed_agents/     Anthropic API Managed Agents (playground export)
   codex_cli/                 OpenAI Codex CLI
   devin/                     Devin CLI (Cognition's `devin`), one `sessions.db` per platform plus a mid-run pair and a sidekick store
+  dsh/                       dsh (DeepSeek Harness), `<cwd-bucket>/<uuid>/session.v3.jsonl.zstd` event logs
   grok-build/                grok-build (xAI `grok` CLI) session directories
   hermes/                    Hermes Agent runtime (single SQLite state.db per profile)
   letta-code/                letta-code (`letta` CLI) client-side transcripts
@@ -359,6 +361,31 @@ sample tree.
 - Anonymization: one edit. An `ls -la` output in `amplified-color` listed the local username as the file owner; it was replaced with `user` (the "Local username" rule below), then the database was vacuumed. Nothing else needed anonymizing.
 - Sweeps: trufflehog 0 verified / 0 unverified over the tree; gitleaks 0 over a `.dump` of each database (gitleaks skips files it sniffs as SQLite); a regex sweep for the real username, email, org and home paths finds 0; every database passes `PRAGMA integrity_check`. The `midrun` pair needed no anonymization edit.
 - Known gaps: only `sidekick` holds a `subagent_heads` row (one, agent `sidekick`; it rides whole on the root Session's options, the partition never reads it, and the link check tests every present head against the shape-derived subagent trees), and no capture produced a `rendered_commits` row; the sidekick capture covers two sequential handoffs only - a third handoff, a fresh start after the head is removed, a sidekick compaction and a sidekick without its parentless brief root are runtime-forged in the adapter's unit tests; no image input; no ACP-lane session (Zed, JetBrains, Xcode, Devin Desktop) and no cloud session; no `hidden = 1` helper session (the `devin/helper` kind is unit-tested against a fixture row flipped to `hidden = 1`); no pre-V5 (linear `messages`) database. A fork's parent link is absent by design of the writer (no table or file records it), not by a capture gap.
+
+### dsh (DeepSeek Harness)
+
+- Source path: `~/.dsh/sessions/<cwd-bucket>/<session-uuid>/session.v3.jsonl.zstd`
+  plus an empty `session.lock` sidecar. `<cwd-bucket>` encodes the working
+  directory (`--tmp-dshfixture-project--` for `/tmp/dshfixture/project`, `--tmp--` for `/tmp`); the
+  session header's `cwd` field is authoritative. The transcript is a
+  zstd-compressed JSONL event log (`{type, seq, time, data}` envelopes; the
+  `session` header is a flat record, `version: 3`).
+- Samples: **synthetic, modeled on the reference corpus** - two sessions
+  (a parent and its `origin: "subagent"` child) written in the real record
+  shapes with redacted content, compressed with the system `zstd`. The
+  mapping decisions were surveyed across 173 real transcripts on 2026-12-20
+  (record-type census, `tool/call` <-> assistant `tool-call` 1:1 mirror,
+  `source.kind` distribution, `surfaceOp` variants); no real session content
+  is committed. Refresh by sandbox self-capture when a dsh build is
+  available, or re-model from a new corpus survey.
+- Row census (decompressed `type` counts):
+  - parent `3f8a1c2e`: session 1, permission/preset 1, sandbox/mode 1,
+    system/message 1, user/message 2, assistant/message 1, tool/call 1,
+    tool/result 1, turn/end 1, todo/write 1, agent/inbox/spliced 1,
+    assistant/attempt 1, compaction/start 1, compaction/summary 1,
+    session/title 1, llm/retry 1 (17 records).
+  - child `7c9d2e4f`: session 1, system/message 1, user/message 1,
+    assistant/message 1 (4 records).
 
 ### grok-build (xAI `grok` CLI)
 
@@ -1128,6 +1155,16 @@ be applied to refreshed samples.
 
 Tracked shortfalls where a future adapter would have untested surface.
 Update as gaps are closed.
+
+- **dsh - synthetic fixture.** The two committed transcripts are modeled on
+  the real record shapes (surveyed 2026-12-20) with redacted content, not a
+  sandbox self-capture: edge shapes seen on the corpus but absent here -
+  `surfaceOp` replace objects, `user/message` content embedding
+  `reasoning`/`tool-call` parts (subagent-settled closings),
+  `agent-message`/`subagent-settled`/`fallback` source kinds, multi-part
+  system content, tool-result `isError: true`, missing `toolCallId` name
+  resolution misses, and plain `.jsonl` (uncompressed) transcripts. Close by
+  sandbox self-capture or a redacted real-session fixture.
 
 - **claude_managed_agents - single session.** All 9 event types are present
   (enough to design the adapter) but there is no second session for an

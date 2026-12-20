@@ -18,7 +18,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use pond::{
     PROTOCOL_VERSION, adapter,
     config::{self, Config, DEFAULT_CONFIG_TOML},
-    embed::{BatchProgress, CandleEmbedder, EmbedSummary, EmbedWorker, Embedder, LazyEmbedder},
+    embed::{BatchProgress, EmbedSummary, EmbedWorker, Embedder, LazyEmbedder, load_configured},
     handlers::{self, IngestSummary, SessionOutcome, SyncEvent, SyncStatus},
     sessions::{
         EmbeddingProgress, LanceArchiveCounts, LanceArchiveExport, LanceArchiveImport,
@@ -1797,7 +1797,7 @@ async fn run() -> anyhow::Result<()> {
             // a read-write open, the inline embed-at-ingest path (the store),
             // so the model loads once. Constructing it loads nothing; with
             // embedding disabled it is never attached, so no path can reach a model.
-            let embedder = Arc::new(LazyEmbedder::candle());
+            let embedder = Arc::new(LazyEmbedder::configured());
             let opened = open_store(storage_path.clone(), &config, true, true, open_mode).await;
             let opened = if open_mode == OpenMode::ReadOnly {
                 opened.context(MCP_OPEN_FAILED)
@@ -1867,7 +1867,7 @@ async fn run() -> anyhow::Result<()> {
             // Lazy: idle `pond mcp` instances in every Claude Code session stay
             // light. The model loads once per process, on the first vector-arm
             // `pond_search`; the read-only store never ingests, so it holds none.
-            let embedder = Arc::new(LazyEmbedder::candle());
+            let embedder = Arc::new(LazyEmbedder::configured());
             let store = Arc::new(
                 open_store(storage_path, &config, true, true, OpenMode::ReadOnly)
                     .await
@@ -1897,7 +1897,7 @@ async fn run() -> anyhow::Result<()> {
             let loaded = Config::load(config_path(config))?;
             let (_, store) =
                 open_store(storage_path, &loaded, false, true, OpenMode::ReadWrite).await?;
-            let embedder = LazyEmbedder::candle();
+            let embedder = LazyEmbedder::configured();
             let request = SearchRequest {
                 protocol_version: PROTOCOL_VERSION,
                 namespace: Some(namespace),
@@ -4664,7 +4664,7 @@ async fn run_sync_stages(
     // embedding disabled none of it is wired, so ingest writes null vectors.
     let mut store = store;
     if pond::embed::embeddings_enabled() {
-        let embedder = Arc::new(LazyEmbedder::candle());
+        let embedder = Arc::new(LazyEmbedder::configured());
         store = store
             .with_embedder(embedder.clone())
             .with_ingest_embed_progress(pond::sessions::IngestEmbedProgress(Arc::new({
@@ -5842,12 +5842,12 @@ async fn run_embed_stage_with_limit(
         return Ok(EmbedSummary::default());
     }
 
-    // Model-swap detection via a LIMIT-1 read of any embedded row's model id,
-    // not the full-column `stale_embedding_count` scan that ran every sync (the
-    // single-active-model invariant makes one row representative).
-    let swapped = store.embedding_model_swapped().await?;
-    if swapped {
-        if !force {
+    // A forced retry can start with mixed model ids after an interrupted migration.
+    // Pay for the exact scan only on this explicit maintenance path.
+    let stale = if force {
+        store.stale_embedding_count().await?
+    } else {
+        if store.embedding_model_swapped().await? {
             bail!(
                 "messages embedded under a different model id; pass `{force_hint}` \
                  to re-embed (the vector index will be rebuilt under the configured \
@@ -5855,19 +5855,16 @@ async fn run_embed_stage_with_limit(
                 pond::embed::model_id(),
             );
         }
-        output(&pond::output::paint(
-            "embed: --force-embed: re-embedding stale-model rows after dropping IVF_SQ",
-            pond::output::yellow(),
-        ))?;
-        store.drop_vector_index().await?;
-    }
+        0
+    };
+    let swapped = stale > 0;
 
     // The manifest-only `unindexed_vector_backlog` cannot be trusted as a zero
     // proof any more: an enabled peer folds a disabled peer's all-null fragments
     // into IVF, which marks them indexed while every row is still unembedded.
     // `embed_backlog_count` is the narrow co-set count (embedding_model IS NULL
     // AND search_text IS NOT NULL) - ~7 s on S3, paid only here, never in sync.
-    let backlog = store.embed_backlog_count().await?;
+    let backlog = store.embed_backlog_count().await?.saturating_add(stale);
     let bar_total = match limit {
         Some(cap) => backlog.min(cap),
         None => backlog,
@@ -5878,7 +5875,28 @@ async fn run_embed_stage_with_limit(
         return Ok(EmbedSummary::default());
     }
 
-    let embedder = CandleEmbedder::load()?;
+    let embedder = load_configured()?;
+    if swapped {
+        let probe = ["Pond embedding model preflight".to_owned()];
+        for vectors in [
+            embedder.embed_documents(&probe)?,
+            embedder.embed_queries(&probe)?,
+        ] {
+            if vectors.len() != 1
+                || vectors[0].len() != pond::sessions::embedding_dim()
+                || !vectors[0].iter().all(|value| value.is_finite())
+                || (vectors[0].iter().map(|value| value * value).sum::<f32>() - 1.0).abs()
+                    > 0.01
+            {
+                bail!("configured model returned an invalid preflight embedding");
+            }
+        }
+        output(&pond::output::paint(
+            "embed: --force-embed: re-embedding stale-model rows after dropping IVF_SQ",
+            pond::output::yellow(),
+        ))?;
+        store.drop_vector_index().await?;
+    }
     let device = embedder.device().to_owned();
     let bar = ProgressBar::with_draw_target(
         Some(bar_total as u64),
@@ -5937,6 +5955,14 @@ async fn run_embed_stage_with_limit(
             format_thousands(summary.messages as u64),
             device,
         ))?;
+    }
+    if force {
+        let remaining = store.stale_embedding_count().await?;
+        if remaining > 0 {
+            bail!(
+                "{remaining} stale embeddings remain; keep vector readers paused and retry `{force_hint}` before rebuilding the vector index"
+            );
+        }
     }
     Ok(summary)
 }

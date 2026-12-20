@@ -92,6 +92,10 @@ Pond is the storage and retrieval layer that sits underneath. Every adapter is a
 
 The v1 surface includes: full CLI, HTTP+JSON and MCP transports, search over three Lance datasets, opt-in `intfloat/multilingual-e5-small` embeddings at FP16 weights (Metal on macOS, CUDA opt-in, CPU fallback), and local-FS / S3 / GCS / Azure backends through Lance's `object_store` integration.
 
+### Experimental Candding / Hindsight (fork)
+
+See the [native backend trial and review gates](docs/researches/candding-hindsight-trial.md) for building the optional feature, running CPU/Metal/CUDA smoke tests, and comparing the existing E5 and Hindsight models. The E5 default remains unchanged.
+
 ## Install
 
 Linux, macOS, and Windows are supported.
@@ -274,6 +278,7 @@ One adapter per harness, in `pond adapters` discovery order; `Reads` is the path
 | `grok-build` | grok-build (xAI `grok` CLI), `~/.grok/sessions` (a relocated `GROK_HOME` is configured as an explicit `path`) | 2026-08-24 |
 | `agy` | Antigravity CLI and its ACP server, `~/.gemini` (both `antigravity-cli/` and `antigravity-acp/`; a relocated `GEMINI_HOME` is configured as an explicit `path`; ingest-only) | 2026-09-10 |
 | `devin` | Devin CLI (Cognition's `devin`), `~/.local/share/devin/cli` (`sessions.db`; `%APPDATA%\devin\cli` on Windows; a relocated `XDG_DATA_HOME` is configured as an explicit `path`; ingest-only) | 2026-09-26 |
+| `dsh` | dsh (DeepSeek Harness), `~/.dsh/sessions` (`<cwd-bucket>/<uuid>/session.v3.jsonl.zstd`; ingest-only) | 2026-12-20 |
 
 ### Verbosity
 
@@ -335,7 +340,7 @@ The upstream schemas that shaped pond's canonical model are documented in [`docs
 | [kilo-org/kilocode](https://github.com/kilo-org/kilocode) | OpenCode fork. Adds `editorContext`, plan-followup, kilocode-specific events. |
 | [badlogic/pi-mono](https://github.com/badlogic/pi-mono) | pi-coding-agent leaf-cursor branching and cross-provider conformance test matrix. |
 | [open-telemetry/semantic-conventions-genai](https://github.com/open-telemetry/semantic-conventions) | GenAI semantic conventions. Inspiration for shape overlap; pond does not derive from OTel. |
-| `packages/pond/tests/fixtures/adapter/` | Session samples for fifteen source harnesses (agy, claude_ai_export, claude_code, claude_desktop_app, claude_managed_agents, codex_cli, devin, grok-build, hermes, letta-code, nanoclaw, oh-my-pi, openclaw, opencode, pi-coding-agent; real captures except the synthetic hermes `state.db` and the generated oh-my-pi corpus). Drives adapter design and serves as adapter test fixtures. |
+| `packages/pond/tests/fixtures/adapter/` | Session samples for sixteen source harnesses (agy, claude_ai_export, claude_code, claude_desktop_app, claude_managed_agents, codex_cli, devin, dsh, grok-build, hermes, letta-code, nanoclaw, oh-my-pi, openclaw, opencode, pi-coding-agent; real captures except the synthetic hermes `state.db` and the generated oh-my-pi corpus). Drives adapter design and serves as adapter test fixtures. |
 
 ## Contributing
 

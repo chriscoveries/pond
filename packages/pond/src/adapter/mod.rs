@@ -33,6 +33,7 @@ mod claude_desktop_app;
 mod codex_cli;
 mod devin;
 mod discovery;
+mod dsh;
 pub mod extract;
 mod grok_build;
 mod hermes;
@@ -55,6 +56,7 @@ pub use discovery::{
     Candidate, apply_to_doc, discover, persist_accept, probe_pathless, probe_unconfigured,
     prompt_and_persist, set_adapter_enabled,
 };
+pub use dsh::{DshAdapter, DshFactory};
 pub use extract::{
     Extracted, Source, extract_bool, extract_compact_repr, extract_raw_record, extract_self_str,
     extract_str, extract_value,
@@ -554,6 +556,7 @@ pub fn registry() -> &'static [&'static dyn AdapterFactory] {
         &GrokBuildFactory,
         &AgyFactory,
         &DevinFactory,
+        &DshFactory,
     ]
 }
 
